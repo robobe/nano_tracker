@@ -47,4 +47,23 @@ For example, a 90° rotation about the origin followed by translation `(100, 20)
 
 Weak fits, projections outside the frame, and shifts greater than half the search side fall back to the original center. The estimate represents apparent background motion in image pixels. Drone translation can cause parallax, and zoom can leave residual motion. Kalman correction is disabled while compensation is enabled.
 
-See the [GUI implementation](../examples/nanotracker_gui.py) for the crop and overlay code.
+## Tracker score
+
+For each candidate in the search crop, the model head outputs two logits, one for background and one for the target. NanoTracker applies a two-class softmax to get the target score:
+
+```text
+target_score = exp(target_logit) / (exp(background_logit) + exp(target_logit))
+```
+
+The implementation computes this in log space for numerical stability. For example, background and target logits of `0` and `2` give a target score of about `0.881`.
+
+To choose a candidate, NanoTracker penalizes large changes in box scale or aspect ratio, then blends that result with a cosine window that favors candidates near the search center:
+
+```text
+penalty = exp(-0.138 × (scale_penalty × ratio_penalty − 1))
+ranking_score = 0.545 × penalty × target_score + 0.455 × window_value
+```
+
+The scale and aspect-ratio penalties are each 1 when the respective quantity matches the previous box and increase as the candidate departs from it in either direction. The candidate with the highest ranking score wins. The frame displays that candidate’s original softmax score as **Tracker score**, rounded to three decimals. Ground-truth IoU is calculated separately from the predicted box and CSV annotation.
+
+See the [GUI implementation](../examples/nanotracker_gui.py) for the crop, scoring, and overlay code.

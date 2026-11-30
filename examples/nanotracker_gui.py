@@ -592,7 +592,7 @@ class TrackerApp:
         cv2.putText(display, "search area", (max(0, search_x), max(18, search_y - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
         if self.show_tracker.get():
-            draw_box(display, measurement, (0, 255, 0), f"track {confidence:.2f}")
+            draw_box(display, measurement, (0, 255, 0), "track")
         if self.show_estimate.get():
             draw_box(display, estimate, (0, 255, 255), "Kalman")
         truth = self.annotations.get(self.frame_index)
@@ -600,7 +600,8 @@ class TrackerApp:
         elapsed = time.perf_counter() - started
         motion_status = "off" if not enabled else "applied" if self.tracker.motion_applied else "skipped"
         suffix = " corrected" if corrected else ""
-        cv2.putText(display, f"FPS {1 / elapsed:.1f}{suffix} | motion {motion_status}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        status = f"Tracker score {confidence:.3f} | FPS {1 / elapsed:.1f}{suffix} | motion {motion_status}"
+        cv2.putText(display, status, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         self.show_frame(display, truth_overlay)
         self.root.after(1, self.track_next)
 
