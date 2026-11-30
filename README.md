@@ -96,6 +96,14 @@ Use `nanotracker.version()` or `NanoTracker.version()` to read the installed ver
 
 ### Annotation GUI
 
+An orange outline marks the search crop NanoTracker used on each processed frame.
+
+In VS Code, choose **Tasks: Run Task → Run Car4 Tracking GUI** to play the bundled video using CUDA. The GUI takes the initial box from frame 0 of [car4.csv](data/car4.csv) and starts tracking automatically. The tracker box is green and the ground-truth box is blue. Clear **Show ground truth** to hide the blue overlay during playback or while paused.
+
+```bash
+uv run --no-sync python examples/nanotracker_gui.py --device cuda --car4
+```
+
 The separate ONNX GUI supports selecting a video, drawing an ROI, optional annotation CSV, IoU, and estimator controls:
 
 ```bash

@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "nanotrackv3"
 BACKBONE = MODEL_DIR / "nanotrack_backbone.onnx"
 HEAD = MODEL_DIR / "nanotrack_head.onnx"
@@ -60,16 +60,20 @@ def load_annotations(path: str | None) -> dict[int, np.ndarray]:
         }
 
 
-def crop(frame: np.ndarray, center: np.ndarray, output_size: int, original_size: int, mean: np.ndarray) -> np.ndarray:
+def crop_box(center: np.ndarray, size: int) -> tuple[int, int, int, int]:
+    x, y = np.floor(center - size / 2).astype(int)
+    return int(x), int(y), size, size
+
+
+def crop(frame: np.ndarray, box: tuple[int, int, int, int], output_size: int, mean: np.ndarray) -> np.ndarray:
     """Extract a padded square crop and convert it to an NCHW float tensor."""
-    half = (original_size + 1) / 2
-    x0, y0 = np.floor(center - half + 0.5).astype(int)
-    x1, y1 = x0 + original_size - 1, y0 + original_size - 1
+    x0, y0, width, height = box
+    x1, y1 = x0 + width - 1, y0 + height - 1
     left, top = max(0, -x0), max(0, -y0)
     right, bottom = max(0, x1 - frame.shape[1] + 1), max(0, y1 - frame.shape[0] + 1)
     padded = cv2.copyMakeBorder(frame, top, bottom, left, right, cv2.BORDER_CONSTANT, value=mean.tolist())
     patch = padded[y0 + top : y1 + top + 1, x0 + left : x1 + left + 1]
-    if output_size != original_size:
+    if output_size != width:
         patch = cv2.resize(patch, (output_size, output_size))
     return patch.transpose(2, 0, 1)[None].astype(np.float32)
 
@@ -159,7 +163,7 @@ class NanoTracker:
         self.mean = frame.mean(axis=(0, 1))
         context = self.size + CONTEXT_AMOUNT * self.size.sum()
         template_size = round(np.sqrt(context[0] * context[1]))
-        template = crop(frame, self.center, EXEMPLAR_SIZE, template_size, self.mean)
+        template = crop(frame, crop_box(self.center, template_size), EXEMPLAR_SIZE, self.mean)
         self.template = self._run_backbone(template)
 
     def reset(self, box: np.ndarray, frame: np.ndarray) -> None:
@@ -173,7 +177,8 @@ class NanoTracker:
         context = self.size + CONTEXT_AMOUNT * self.size.sum()
         template_size = np.sqrt(context[0] * context[1])
         scale = EXEMPLAR_SIZE / template_size
-        search = crop(frame, self.center, INSTANCE_SIZE, round(template_size * INSTANCE_SIZE / EXEMPLAR_SIZE), self.mean)
+        self.search_box = crop_box(self.center, round(template_size * INSTANCE_SIZE / EXEMPLAR_SIZE))
+        search = crop(frame, self.search_box, INSTANCE_SIZE, self.mean)
         search_features = self._run_backbone(search)
         cls, loc = self._run_head(self.template, search_features)
 
@@ -208,11 +213,12 @@ class NanoTracker:
         return np.r_[self.center - self.size / 2, self.size], float(scores[best])
 
 
-def draw_box(frame: np.ndarray, box: np.ndarray, color: tuple[int, int, int], label: str) -> None:
+def draw_box(frame: np.ndarray, box: np.ndarray, color: tuple[int, int, int], label: str, *, ground_truth: bool = False) -> None:
     """Draw a labeled bounding box on an OpenCV frame."""
     x, y, width, height = np.round(box).astype(int)
-    cv2.rectangle(frame, (x, y), (x + width, y + height), color, 2)
-    cv2.putText(frame, label, (x, max(18, y - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+    cv2.rectangle(frame, (x, y), (x + width, y + height), color, 1 if ground_truth else 2)
+    label_y = min(frame.shape[0] - 4, y + height + 18) if ground_truth else max(18, y - 6)
+    cv2.putText(frame, label, (x, label_y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
 
 
 def self_check() -> None:
@@ -247,21 +253,24 @@ class TrackerApp:
     PREVIEW_WIDTH = 960
     PREVIEW_HEIGHT = 540
 
-    def __init__(self, root, device: str, video_path: str | None = None) -> None:
+    def __init__(self, root, device: str, video_path: str | None = None, *, car4: bool = False) -> None:
         import tkinter as tk
-        from tkinter import ttk
+        from tkinter import messagebox, ttk
 
         self.root, self.tk, self.ttk, self.device = root, tk, ttk, device
         self.video_path = tk.StringVar(value=video_path or "")
         self.annotation_path = tk.StringVar()
         self.show_tracker = tk.BooleanVar(value=True)
         self.show_annotations = tk.BooleanVar(value=True)
-        self.show_estimate = tk.BooleanVar(value=True)
+        self.show_estimate = tk.BooleanVar(value=not car4)
         self.correct_tracker = tk.BooleanVar()
         self.threshold = tk.StringVar(value="0.20")
         self.status = tk.StringVar(value="Warming ONNX Runtime…")
         self.capture = None
         self.first_frame: np.ndarray | None = None
+        self.display_frame: np.ndarray | None = None
+        self.truth_overlay: tuple[np.ndarray, str] | None = None
+        self.autoplay = False
         self.annotations: dict[int, np.ndarray] = {}
         self.roi: tuple[float, float, float, float] | None = None
         self.drag_start: tuple[float, float] | None = None
@@ -289,7 +298,7 @@ class TrackerApp:
         controls = ttk.Frame(root)
         controls.grid(row=2, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
         ttk.Checkbutton(controls, text="Show tracker", variable=self.show_tracker).pack(side="left")
-        ttk.Checkbutton(controls, text="Show annotation", variable=self.show_annotations).pack(side="left", padx=(12, 0))
+        ttk.Checkbutton(controls, text="Show ground truth", variable=self.show_annotations, command=self.render_frame).pack(side="left", padx=(12, 0))
         ttk.Checkbutton(controls, text="Show estimate", variable=self.show_estimate).pack(side="left", padx=(12, 0))
         ttk.Checkbutton(controls, text="Correct tracker on disagreement", variable=self.correct_tracker).pack(side="left", padx=(12, 4))
         ttk.Label(controls, text="IoU threshold").pack(side="left", padx=(8, 4))
@@ -313,6 +322,19 @@ class TrackerApp:
         root.after(50, self.poll_warmup)
         if video_path:
             self.load_video()
+        if car4 and self.first_frame is not None:
+            csv_path = ROOT / "data" / "car4.csv"
+            self.annotation_path.set(str(csv_path))
+            try:
+                seed = load_annotations(str(csv_path))[0]
+                if not np.isfinite(seed).all() or min(seed[2:]) <= 0:
+                    raise ValueError("Frame 0 box must be finite with positive dimensions.")
+            except (OSError, KeyError, ValueError):
+                messagebox.showerror("Car4 annotations", f"A valid frame 0 box is required in {csv_path}.")
+            else:
+                self.roi = tuple(seed)
+                self.autoplay = True
+                self.show_frame(self.first_frame)
 
     def _path_row(self, label, variable, command, row, button_label) -> None:
         self.ttk.Label(self.root, text=label).grid(row=row, column=0, padx=8, pady=4, sticky="w")
@@ -338,6 +360,9 @@ class TrackerApp:
         self.status.set(f"Ready: {self.tracker.provider}. Choose a video and draw its ROI.")
         if self.first_frame is not None:
             self.start_button.configure(state="normal")
+        if self.autoplay:
+            self.autoplay = False
+            self.start()
 
     def choose_video(self) -> None:
         from tkinter import filedialog
@@ -357,6 +382,7 @@ class TrackerApp:
     def load_video(self) -> None:
         from tkinter import messagebox
 
+        self.autoplay = False
         self.stop()
         if self.capture:
             self.capture.release()
@@ -436,6 +462,11 @@ class TrackerApp:
         self.pause_button.configure(state="normal", text="Pause")
         self.stop_button.configure(state="normal")
         self.status.set(f"Tracking with {self.tracker.provider}.")
+        display = self.first_frame.copy()
+        if self.show_tracker.get():
+            draw_box(display, self.roi, (0, 255, 0), "track")
+        truth = self.annotations.get(0)
+        self.show_frame(display, (truth, "truth") if truth is not None else None)
         self.root.after(1, self.track_next)
 
     def pause(self) -> None:
@@ -476,20 +507,34 @@ class TrackerApp:
             self.estimator.correct(measurement)
         self.frame_index += 1
         display = frame.copy()
+        cv2.rectangle(display, self.tracker.search_box, (0, 165, 255), 2)
+        search_x, search_y, _, _ = self.tracker.search_box
+        cv2.putText(display, "search area", (max(0, search_x), max(18, search_y - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
         if self.show_tracker.get():
             draw_box(display, measurement, (0, 255, 0), f"track {confidence:.2f}")
         if self.show_estimate.get():
             draw_box(display, estimate, (0, 255, 255), "estimate")
         truth = self.annotations.get(self.frame_index)
-        if truth is not None and self.show_annotations.get():
-            draw_box(display, truth, (255, 0, 0), f"truth IoU {iou(measurement, truth):.2f}")
+        truth_overlay = (truth, f"truth IoU {iou(measurement, truth):.2f}") if truth is not None else None
         elapsed = time.perf_counter() - started
         suffix = " corrected" if corrected else ""
         cv2.putText(display, f"FPS {1 / elapsed:.1f}{suffix}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        self.show_frame(display)
+        self.show_frame(display, truth_overlay)
         self.root.after(1, self.track_next)
 
-    def show_frame(self, frame: np.ndarray) -> None:
+    def show_frame(self, frame: np.ndarray, truth_overlay: tuple[np.ndarray, str] | None = None) -> None:
+        self.display_frame, self.truth_overlay = frame, truth_overlay
+        self.render_frame()
+
+    def render_frame(self) -> None:
+        frame = self.display_frame
+        if frame is None:
+            return
+        if self.truth_overlay is not None and self.show_annotations.get():
+            box, label = self.truth_overlay
+            frame = frame.copy()
+            draw_box(frame, box, (255, 0, 0), label, ground_truth=True)
         height, width = frame.shape[:2]
         self.preview_scale = min(self.PREVIEW_WIDTH / width, self.PREVIEW_HEIGHT / height)
         preview_size = (round(width * self.preview_scale), round(height * self.preview_scale))
@@ -508,6 +553,9 @@ class TrackerApp:
         else:
             self.frame_shape = self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
         self.canvas.tag_lower(self.frame_shape)
+        if self.roi_shape:
+            self.canvas.delete(self.roi_shape)
+            self.roi_shape = None
         if self.roi and not self.running:
             x, y, width, height = self.roi
             self.roi_shape = self.canvas.create_rectangle(x * self.preview_scale + offset_x, y * self.preview_scale + offset_y, (x + width) * self.preview_scale + offset_x, (y + height) * self.preview_scale + offset_y, outline="white", width=2)
@@ -517,16 +565,20 @@ def main() -> None:
     """Run the one-screen GUI or preserve the existing headless mode."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
-    parser.add_argument("--input", help="local video path; omitting it opens the file chooser")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--input", help="local video path; omitting it opens the file chooser")
+    source.add_argument("--car4", action="store_true", help="play the bundled Car4 video using its frame 0 annotation")
     parser.add_argument("--roi", type=parse_roi, help="initial box: x,y,width,height")
     parser.add_argument("--no-display", action="store_true", help="run without OpenCV windows")
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
+    if args.car4 and args.no_display:
+        parser.error("--car4 requires the GUI")
     if args.self_check:
         self_check()
         return
     if not BACKBONE.is_file() or not HEAD.is_file():
-        sys.exit("NanoTrack V3 model files are missing from models/nanotrackv3/")
+        sys.exit(f"NanoTrack V3 model files are missing from {MODEL_DIR}")
     if args.no_display and (not args.input or not args.roi):
         sys.exit("--no-display requires --input and --roi")
 
@@ -534,7 +586,8 @@ def main() -> None:
         import tkinter as tk
 
         root = tk.Tk()
-        TrackerApp(root, args.device, args.input)
+        video_path = str(ROOT / "data" / "car4.mp4") if args.car4 else args.input
+        TrackerApp(root, args.device, video_path, car4=args.car4)
         root.mainloop()
         return
 
