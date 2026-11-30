@@ -5,8 +5,9 @@
 | Tracker result | Green | `(0, 255, 0)` | NanoTracker’s predicted target box on the current frame. On frame 0, this is the initial target box. |
 | Ground truth | Blue | `(255, 0, 0)` | The annotation for the current frame from the CSV. The **Show ground truth** checkbox controls this overlay. |
 | Search area | Orange | `(0, 165, 255)` | The square crop NanoTracker used to look for the target on the current frame. The first search runs on frame 1. |
+| Kalman-guided search area | Cyan | `(255, 255, 0)` | The crop used when searching from the Kalman prediction during recovery. |
 | Original search area | Magenta | `(255, 0, 255)` | Where the search crop would have been before drone-motion compensation. Shown when compensation moves the crop. |
-| Kalman estimate | Yellow | `(0, 255, 255)` | The filtered box after incorporating the current tracker result, or the prediction if the result is rejected. **Show Kalman box** controls this overlay. |
+| Kalman estimate | Yellow | `(0, 255, 255)` | The filtered box after incorporating the current tracker result, or the prediction if the result is rejected or it fails the tracker-score or appearance gate. **Show Kalman box** controls this overlay. |
 
 The Kalman filter tracks the box center, square root of its area, and width-to-height ratio, plus a per-frame velocity for each. It reconstructs the width as `size × sqrt(ratio)` and the height as `size / sqrt(ratio)`.
 
@@ -66,4 +67,14 @@ ranking_score = 0.545 × penalty × target_score + 0.455 × window_value
 
 The scale and aspect-ratio penalties are each 1 when the respective quantity matches the previous box and increase as the candidate departs from it in either direction. The candidate with the highest ranking score wins. The frame displays that candidate’s original softmax score as **Tracker score**, rounded to three decimals. Ground-truth IoU is calculated separately from the predicted box and CSV annotation.
 
+### Kalman appearance gate
+
+Kalman accepts a measurement only when the tracker score is at least `0.90` and the appearance similarity is at least `0.65`, subject to the existing disagreement check. The tracker extracts backbone features from a template-sized crop around the reported box and computes cosine similarity between the flattened features and the original target template. When a measurement fails a gate, the yellow box continues on Kalman's prediction.
+
+During normal tracking, appearance is checked every third frame. Kalman predicts on the intervening frames and incorporates only verified boxes. A tracker score below `0.90` or a failed appearance check starts recovery. Starting on the next frame, NanoTracker takes both the search center and the width and height used in the search-size formula from the current Kalman prediction, subject to the tracker’s frame bounds. It keeps the original appearance template. The orange box on the loss frame shows the crop that was used before the rejection. Each score-qualified recovery candidate gets an appearance check. The HUD shows **reacquiring** until a candidate passes both gates. The Kalman-guided search takes precedence over drone-motion compensation during recovery.
+
+The appearance cutoff was tuned on Car4 using the CSV for evaluation. On that clip, it accepted all 129 score-qualified boxes with IoU at least 0.50 and rejected all 115 score-qualified boxes with zero IoU. This is an in-clip tuning result and does not establish the cutoff for other videos.
+
 See the [GUI implementation](../examples/nanotracker_gui.py) for the crop, scoring, and overlay code.
+
+The GUI pauses on the first rejected frame of each loss episode and reports the reason. **Step frame** advances once while staying paused. **Play** continues through recovery. The cyan crop shows where NanoTracker searched using the yellow Kalman prediction.

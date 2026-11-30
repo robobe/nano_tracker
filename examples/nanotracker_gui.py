@@ -30,6 +30,9 @@ INSTANCE_SIZE = 255  # Search crop size in pixels.
 OUTPUT_SIZE = 15  # Matching-head grid width and height.
 STRIDE = 16  # Input pixels represented by one output cell.
 WINDOW_INFLUENCE = 0.455  # Bias toward locations near the previous target.
+KALMAN_MIN_SCORE = 0.9
+KALMAN_MIN_APPEARANCE = 0.65
+APPEARANCE_CHECK_INTERVAL = 3
 PENALTY_K = 0.138  # Penalize abrupt scale or aspect-ratio changes.
 LR = 0.348  # Update rate for the tracked box.
 
@@ -207,16 +210,28 @@ class NanoTracker:
         """Match template and search features to produce scores and box offsets."""
         return self.head.run(None, {"input1": template, "input2": search})
 
+    def _template_features(self, frame: np.ndarray, center: np.ndarray, size: np.ndarray) -> np.ndarray:
+        context = size + CONTEXT_AMOUNT * size.sum()
+        side = round(np.sqrt(context[0] * context[1]))
+        template = crop(frame, crop_box(center, side), EXEMPLAR_SIZE, self.mean)
+        return self._run_backbone(template)
+
+    def appearance_similarity(self, frame: np.ndarray, box: np.ndarray) -> float:
+        """Compare the candidate with the original target template."""
+        x, y, width, height = box
+        center = np.array([x + (width - 1) / 2, y + (height - 1) / 2])
+        candidate = self._template_features(frame, center, box[2:]).ravel()
+        reference = self.template.ravel()
+        norm = np.linalg.norm(reference) * np.linalg.norm(candidate)
+        return float(np.dot(reference, candidate) / norm) if norm > 0 else 0.0
+
     def initialize(self, frame: np.ndarray, box: tuple[float, float, float, float]) -> None:
         """Store the initial box and extract its template features."""
         x, y, width, height = box
         self.center = np.array([x + (width - 1) / 2, y + (height - 1) / 2])
         self.size = np.array([width, height])
         self.mean = frame.mean(axis=(0, 1))
-        context = self.size + CONTEXT_AMOUNT * self.size.sum()
-        template_size = round(np.sqrt(context[0] * context[1]))
-        template = crop(frame, crop_box(self.center, template_size), EXEMPLAR_SIZE, self.mean)
-        self.template = self._run_backbone(template)
+        self.template = self._template_features(frame, self.center, self.size)
 
     def reset(self, box: np.ndarray, frame: np.ndarray) -> None:
         """Move the search state to an externally supplied box without replacing its template."""
@@ -351,6 +366,7 @@ class TrackerApp:
         self.estimator: KalmanBoxEstimator | None = None
         self.running = False
         self.paused = False
+        self.play_timer = None
         self.frame_index = 0
         self.warm_results: queue.Queue[tuple[str, object]] = queue.Queue()
 
@@ -382,6 +398,8 @@ class TrackerApp:
         self.start_button.pack(side="left", padx=4)
         self.pause_button = ttk.Button(buttons, text="Pause", command=self.pause, state="disabled")
         self.pause_button.pack(side="left", padx=4)
+        self.step_button = ttk.Button(buttons, text="Step frame", command=self.step, state="disabled")
+        self.step_button.pack(side="left", padx=4)
         self.stop_button = ttk.Button(buttons, text="Stop", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=4)
         self.canvas = tk.Canvas(root, width=self.PREVIEW_WIDTH, height=self.PREVIEW_HEIGHT, background="black", highlightthickness=0)
@@ -526,6 +544,7 @@ class TrackerApp:
         self.previous_gray = cv2.cvtColor(self.first_frame, cv2.COLOR_BGR2GRAY)
         self.estimator = KalmanBoxEstimator()
         self.estimator.initialize(self.roi)
+        self.recovering = False
         self.capture.set(cv2.CAP_PROP_POS_FRAMES, 1)
         self.frame_index = 0
         self.running, self.paused = True, False
@@ -541,20 +560,38 @@ class TrackerApp:
             draw_box(display, self.roi, (0, 255, 0), "track")
         truth = self.annotations.get(0)
         self.show_frame(display, (truth, "truth") if truth is not None else None)
-        self.root.after(1, self.track_next)
+        self.play_timer = self.root.after(1, self.play_next)
 
     def pause(self) -> None:
         if not self.running:
             return
-        self.paused = not self.paused
-        self.pause_button.configure(text="Resume" if self.paused else "Pause")
-        self.status.set("Paused." if self.paused else "Tracking…")
+        self.set_paused(not self.paused)
+        self.status.set(f"Paused at frame {self.frame_index}." if self.paused else "Playing…")
         if not self.paused:
-            self.root.after(1, self.track_next)
+            self.play_timer = self.root.after(1, self.play_next)
+
+    def set_paused(self, paused: bool) -> None:
+        if self.play_timer is not None:
+            self.root.after_cancel(self.play_timer)
+            self.play_timer = None
+        self.paused = paused
+        self.pause_button.configure(text="Play" if paused else "Pause")
+        self.step_button.configure(state="normal" if paused else "disabled")
+
+    def play_next(self) -> None:
+        self.play_timer = None
+        self.track_next()
+        if self.running and not self.paused:
+            self.play_timer = self.root.after(1, self.play_next)
+
+    def step(self) -> None:
+        if self.running and self.paused:
+            self.track_next()
 
     def stop(self) -> None:
         was_running = self.running
-        self.running, self.paused = False, False
+        self.running = False
+        self.set_paused(False)
         self.pause_button.configure(state="disabled", text="Pause")
         self.stop_button.configure(state="disabled")
         if self.tracker and self.first_frame is not None:
@@ -564,7 +601,7 @@ class TrackerApp:
             self.status.set("Stopped. Draw a new ROI or press Start to restart.")
 
     def track_next(self) -> None:
-        if not self.running or self.paused or not self.capture or not self.tracker or not self.estimator:
+        if not self.running or not self.capture or not self.tracker or not self.estimator:
             return
         ok, frame = self.capture.read()
         if not ok:
@@ -575,22 +612,36 @@ class TrackerApp:
         estimate = self.estimator.predict()
         enabled = self.compensate_motion.get()
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        motion = background_motion(self.previous_gray, gray, self.tracker.center, self.tracker.size) if enabled else None
+        was_recovering = self.recovering
+        motion = None
+        if self.recovering:
+            self.tracker.reset(estimate, frame)
+        elif enabled:
+            motion = background_motion(self.previous_gray, gray, self.tracker.center, self.tracker.size)
         self.previous_gray = gray
         measurement, confidence = self.tracker.track(frame, motion)
-        corrected = should_correct(estimate, measurement, self.correct_tracker.get() and not enabled, float(self.threshold.get()))
+        self.frame_index += 1
+        corrected = should_correct(
+            estimate, measurement, self.correct_tracker.get() and not enabled and not self.recovering,
+            float(self.threshold.get()),
+        )
         if corrected:
             self.tracker.reset(estimate, frame)
-        else:
-            estimate = self.estimator.correct(measurement)
-        self.frame_index += 1
+        elif confidence < KALMAN_MIN_SCORE:
+            self.recovering = True
+        elif self.recovering or self.frame_index % APPEARANCE_CHECK_INTERVAL == 0:
+            appearance = self.tracker.appearance_similarity(frame, measurement)
+            self.recovering = not (appearance >= KALMAN_MIN_APPEARANCE)
+            if not self.recovering:
+                estimate = self.estimator.correct(measurement)
         display = frame.copy()
         if self.tracker.search_box != self.tracker.original_search_box:
             cv2.rectangle(display, self.tracker.original_search_box, (255, 0, 255), 1)
-        cv2.rectangle(display, self.tracker.search_box, (0, 165, 255), 2)
+        search_color = (255, 255, 0) if was_recovering else (0, 165, 255)
+        cv2.rectangle(display, self.tracker.search_box, search_color, 2)
         search_x, search_y, _, _ = self.tracker.search_box
-        cv2.putText(display, "search area", (max(0, search_x), max(18, search_y - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
+        cv2.putText(display, "Kalman search" if was_recovering else "search area", (max(0, search_x), max(18, search_y - 6)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, search_color, 2)
         if self.show_tracker.get():
             draw_box(display, measurement, (0, 255, 0), "track")
         if self.show_estimate.get():
@@ -600,10 +651,19 @@ class TrackerApp:
         elapsed = time.perf_counter() - started
         motion_status = "off" if not enabled else "applied" if self.tracker.motion_applied else "skipped"
         suffix = " corrected" if corrected else ""
-        status = f"Tracker score {confidence:.3f} | FPS {1 / elapsed:.1f}{suffix} | motion {motion_status}"
+        recovery = " | reacquiring" if self.recovering else ""
+        status = f"Frame {self.frame_index} | Tracker score {confidence:.3f} | FPS {int(1 / elapsed):03d}{suffix} | motion {motion_status}{recovery}"
         cv2.putText(display, status, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         self.show_frame(display, truth_overlay)
-        self.root.after(1, self.track_next)
+        if self.recovering and not was_recovering:
+            reason = "low tracker score" if confidence < KALMAN_MIN_SCORE else "appearance mismatch"
+            self.set_paused(True)
+            self.status.set(f"Tracking lost at frame {self.frame_index} ({reason}). Step frame or Play.")
+        elif was_recovering and not self.recovering:
+            self.status.set(f"Target reacquired at frame {self.frame_index}.")
+        elif self.paused:
+            state = "Searching around the Kalman prediction" if self.recovering else "Tracking"
+            self.status.set(f"{state} at frame {self.frame_index}. Step frame or Play.")
 
     def show_frame(self, frame: np.ndarray, truth_overlay: tuple[np.ndarray, str] | None = None) -> None:
         self.display_frame, self.truth_overlay = frame, truth_overlay
