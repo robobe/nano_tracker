@@ -2,12 +2,15 @@
 
 | Bounding box | GUI color | OpenCV BGR | What it shows |
 | --- | --- | --- | --- |
+| Final result | Red | `(0, 0, 255)` | Drawn above the other boxes. Uses NanoTracker’s result during normal tracking and the Kalman prediction when recovery starts or a measurement is rejected by the disagreement check. |
 | Tracker result | Green | `(0, 255, 0)` | NanoTracker’s predicted target box on the current frame. On frame 0, this is the initial target box. |
-| Ground truth | Blue | `(255, 0, 0)` | The annotation for the current frame from the CSV. The **Show ground truth** checkbox controls this overlay. |
+| Ground truth | Blue | `(255, 0, 0)` | The annotation for the current frame from the CSV.  |
 | Search area | Orange | `(0, 165, 255)` | The square crop NanoTracker used to look for the target on the current frame. The first search runs on frame 1. |
 | Kalman-guided search area | Cyan | `(255, 255, 0)` | The crop used when searching from the Kalman prediction during recovery. |
 | Original search area | Magenta | `(255, 0, 255)` | Where the search crop would have been before drone-motion compensation. Shown when compensation moves the crop. |
-| Kalman estimate | Yellow | `(0, 255, 255)` | The filtered box after incorporating the current tracker result, or the prediction if the result is rejected or it fails the tracker-score or appearance gate. **Show Kalman box** controls this overlay. |
+| Kalman estimate | Yellow | `(0, 255, 255)` | The filtered box after incorporating the current tracker result, or the prediction if the result is rejected or it fails the tracker-score or appearance gate. |
+
+The **Bounding box overlays** legend has a checkbox for each color. Changes apply to the displayed frame immediately, including while paused.
 
 The Kalman filter tracks the box center, square root of its area, and width-to-height ratio, plus a per-frame velocity for each. It reconstructs the width as `size × sqrt(ratio)` and the height as `size / sqrt(ratio)`.
 

@@ -329,6 +329,17 @@ def warm_tracker(device: str) -> NanoTracker:
     return tracker
 
 
+BOX_LEGEND = {
+    "final": ((0, 0, 255), "Final", "Selected output"),
+    "tracker": ((0, 255, 0), "Tracker", "Raw tracker result"),
+    "truth": ((255, 0, 0), "Ground truth", "CSV annotation"),
+    "kalman": ((0, 255, 255), "Kalman", "Filtered or predicted box"),
+    "search": ((0, 165, 255), "Search", "Normal tracker crop"),
+    "recovery": ((255, 255, 0), "Kalman search", "Recovery crop"),
+    "original": ((255, 0, 255), "Original search", "Crop before motion compensation"),
+}
+
+
 class TrackerApp:
     """One-window GUI for video selection, ROI selection, and live tracking."""
 
@@ -342,9 +353,7 @@ class TrackerApp:
         self.root, self.tk, self.ttk, self.device = root, tk, ttk, device
         self.video_path = tk.StringVar(value=video_path or "")
         self.annotation_path = tk.StringVar()
-        self.show_tracker = tk.BooleanVar(value=True)
-        self.show_annotations = tk.BooleanVar(value=True)
-        self.show_estimate = tk.BooleanVar(value=True)
+        self.visible_boxes = {kind: tk.BooleanVar(value=True) for kind in BOX_LEGEND}
         self.correct_tracker = tk.BooleanVar()
         self.compensate_motion = tk.BooleanVar(value=False)
         self.threshold = tk.StringVar(value="0.20")
@@ -352,7 +361,7 @@ class TrackerApp:
         self.capture = None
         self.first_frame: np.ndarray | None = None
         self.display_frame: np.ndarray | None = None
-        self.truth_overlay: tuple[np.ndarray, str] | None = None
+        self.box_overlays: dict[str, tuple[np.ndarray | tuple[int, int, int, int], str]] = {}
         self.autoplay = False
         self.annotations: dict[int, np.ndarray] = {}
         self.roi: tuple[float, float, float, float] | None = None
@@ -372,24 +381,32 @@ class TrackerApp:
 
         root.title("NanoTracker")
         root.columnconfigure(1, weight=1)
-        root.rowconfigure(4, weight=1)
+        root.rowconfigure(5, weight=1)
         self._path_row("Video", self.video_path, self.choose_video, 0, "Choose video")
         self.ttk.Label(root, text="Annotations").grid(row=1, column=0, padx=8, pady=4, sticky="w")
         self.annotation_entry = ttk.Entry(root, textvariable=self.annotation_path)
         self.annotation_entry.grid(row=1, column=1, padx=8, pady=4, sticky="ew")
         self.annotation_button = ttk.Button(root, text="Choose CSV", command=self.choose_annotations)
         self.annotation_button.grid(row=1, column=2, padx=8, pady=4)
+        legend = ttk.LabelFrame(root, text="Bounding box overlays")
+        legend.grid(row=2, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
+        for index, (kind, (color, name, description)) in enumerate(BOX_LEGEND.items()):
+            row, column = divmod(index, 4)
+            item = ttk.Frame(legend)
+            item.grid(row=row, column=column, padx=6, sticky="w")
+            blue, green, red = color
+            tk.Label(item, background=f"#{red:02x}{green:02x}{blue:02x}", width=2).pack(side="left")
+            ttk.Checkbutton(
+                item, text=f"{name} · {description}", variable=self.visible_boxes[kind], command=self.render_frame,
+            ).pack(side="left")
         controls = ttk.Frame(root)
-        controls.grid(row=2, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
-        ttk.Checkbutton(controls, text="Show tracker", variable=self.show_tracker).pack(side="left")
-        ttk.Checkbutton(controls, text="Show ground truth", variable=self.show_annotations, command=self.render_frame).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(controls, text="Show Kalman box", variable=self.show_estimate).pack(side="left", padx=(12, 0))
+        controls.grid(row=3, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
         correction = ttk.Checkbutton(controls, text="Correct tracker on disagreement", variable=self.correct_tracker)
         correction.pack(side="left", padx=(12, 4))
         ttk.Label(controls, text="IoU threshold").pack(side="left", padx=(8, 4))
         ttk.Spinbox(controls, from_=0.01, to=0.99, increment=0.01, textvariable=self.threshold, width=5).pack(side="left")
         buttons = ttk.Frame(root)
-        buttons.grid(row=3, column=0, columnspan=3, padx=8, pady=4, sticky="e")
+        buttons.grid(row=4, column=0, columnspan=3, padx=8, pady=4, sticky="e")
         ttk.Checkbutton(
             buttons, text="Compensate drone motion", variable=self.compensate_motion,
             command=lambda: correction.configure(state="disabled" if self.compensate_motion.get() else "normal"),
@@ -403,11 +420,11 @@ class TrackerApp:
         self.stop_button = ttk.Button(buttons, text="Stop", command=self.stop, state="disabled")
         self.stop_button.pack(side="left", padx=4)
         self.canvas = tk.Canvas(root, width=self.PREVIEW_WIDTH, height=self.PREVIEW_HEIGHT, background="black", highlightthickness=0)
-        self.canvas.grid(row=4, column=0, columnspan=3, padx=8, pady=4, sticky="nsew")
+        self.canvas.grid(row=5, column=0, columnspan=3, padx=8, pady=4, sticky="nsew")
         self.canvas.bind("<ButtonPress-1>", self.begin_roi)
         self.canvas.bind("<B1-Motion>", self.drag_roi)
         self.canvas.bind("<ButtonRelease-1>", self.finish_roi)
-        ttk.Label(root, textvariable=self.status).grid(row=5, column=0, columnspan=3, padx=8, pady=(0, 8), sticky="w")
+        ttk.Label(root, textvariable=self.status).grid(row=6, column=0, columnspan=3, padx=8, pady=(0, 8), sticky="w")
 
         threading.Thread(target=self._warm, daemon=True).start()
         root.after(50, self.poll_warmup)
@@ -555,11 +572,13 @@ class TrackerApp:
         self.pause_button.configure(state="normal", text="Pause")
         self.stop_button.configure(state="normal")
         self.status.set(f"Tracking with {self.tracker.provider}.")
-        display = self.first_frame.copy()
-        if self.show_tracker.get():
-            draw_box(display, self.roi, (0, 255, 0), "track")
+        initial = np.asarray(self.roi)
+        boxes = {"tracker": (initial, "track")}
         truth = self.annotations.get(0)
-        self.show_frame(display, (truth, "truth") if truth is not None else None)
+        if truth is not None:
+            boxes["truth"] = (truth, "truth")
+        boxes["final"] = (initial, "Final: initial")
+        self.show_frame(self.first_frame, boxes)
         self.play_timer = self.root.after(1, self.play_next)
 
     def pause(self) -> None:
@@ -635,26 +654,24 @@ class TrackerApp:
             if not self.recovering:
                 estimate = self.estimator.correct(measurement)
         display = frame.copy()
+        boxes = {}
         if self.tracker.search_box != self.tracker.original_search_box:
-            cv2.rectangle(display, self.tracker.original_search_box, (255, 0, 255), 1)
-        search_color = (255, 255, 0) if was_recovering else (0, 165, 255)
-        cv2.rectangle(display, self.tracker.search_box, search_color, 2)
-        search_x, search_y, _, _ = self.tracker.search_box
-        cv2.putText(display, "Kalman search" if was_recovering else "search area", (max(0, search_x), max(18, search_y - 6)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, search_color, 2)
-        if self.show_tracker.get():
-            draw_box(display, measurement, (0, 255, 0), "track")
-        if self.show_estimate.get():
-            draw_box(display, estimate, (0, 255, 255), "Kalman")
+            boxes["original"] = (self.tracker.original_search_box, "")
+        search_kind = "recovery" if was_recovering else "search"
+        boxes[search_kind] = (self.tracker.search_box, BOX_LEGEND[search_kind][1])
+        boxes["tracker"] = (measurement, "track")
+        boxes["kalman"] = (estimate, "Kalman")
         truth = self.annotations.get(self.frame_index)
-        truth_overlay = (truth, f"truth IoU {iou(measurement, truth):.2f}") if truth is not None else None
+        if truth is not None:
+            boxes["truth"] = (truth, f"truth IoU {iou(measurement, truth):.2f}")
         elapsed = time.perf_counter() - started
         motion_status = "off" if not enabled else "applied" if self.tracker.motion_applied else "skipped"
         suffix = " corrected" if corrected else ""
         recovery = " | reacquiring" if self.recovering else ""
         status = f"Frame {self.frame_index} | Tracker score {confidence:.3f} | FPS {int(1 / elapsed):03d}{suffix} | motion {motion_status}{recovery}"
         cv2.putText(display, status, (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
-        self.show_frame(display, truth_overlay)
+        boxes["final"] = (estimate, "Final: Kalman") if self.recovering or corrected else (measurement, "Final: track")
+        self.show_frame(display, boxes)
         if self.recovering and not was_recovering:
             reason = "low tracker score" if confidence < KALMAN_MIN_SCORE else "appearance mismatch"
             self.set_paused(True)
@@ -665,18 +682,29 @@ class TrackerApp:
             state = "Searching around the Kalman prediction" if self.recovering else "Tracking"
             self.status.set(f"{state} at frame {self.frame_index}. Step frame or Play.")
 
-    def show_frame(self, frame: np.ndarray, truth_overlay: tuple[np.ndarray, str] | None = None) -> None:
-        self.display_frame, self.truth_overlay = frame, truth_overlay
+    def show_frame(self, frame: np.ndarray, boxes: dict | None = None) -> None:
+        self.display_frame = frame
+        self.box_overlays = boxes if boxes is not None else {}
         self.render_frame()
 
     def render_frame(self) -> None:
         frame = self.display_frame
         if frame is None:
             return
-        if self.truth_overlay is not None and self.show_annotations.get():
-            box, label = self.truth_overlay
+        if self.box_overlays:
             frame = frame.copy()
-            draw_box(frame, box, (255, 0, 0), label, ground_truth=True)
+        for kind, (box, label) in self.box_overlays.items():
+            if not self.visible_boxes[kind].get():
+                continue
+            color = BOX_LEGEND[kind][0]
+            if kind in ("original", "search", "recovery"):
+                cv2.rectangle(frame, box, color, 1 if kind == "original" else 2)
+                if label:
+                    x, y, _, _ = box
+                    cv2.putText(frame, label, (max(0, x), max(18, y - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
+            else:
+                draw_box(frame, box, color, label, ground_truth=kind == "truth")
         height, width = frame.shape[:2]
         self.preview_scale = min(self.PREVIEW_WIDTH / width, self.PREVIEW_HEIGHT / height)
         preview_size = (round(width * self.preview_scale), round(height * self.preview_scale))
