@@ -79,7 +79,7 @@ def crop(frame: np.ndarray, box: tuple[int, int, int, int], output_size: int, me
 
 
 class KalmanBoxEstimator:
-    """Estimate a box using constant centre/size velocity."""
+    """Estimate center, square root of area, and aspect ratio with constant velocities."""
 
     def __init__(self) -> None:
         self.filter = cv2.KalmanFilter(8, 4)
@@ -93,12 +93,15 @@ class KalmanBoxEstimator:
     @staticmethod
     def _state(box: np.ndarray | tuple[float, float, float, float]) -> np.ndarray:
         x, y, width, height = box
-        return np.array([x + width / 2, y + height / 2, width, height], dtype=np.float32)
+        size = np.sqrt(width * height)
+        return np.array([x + width / 2, y + height / 2, size, width / height], dtype=np.float32)
 
     @staticmethod
     def _box(state: np.ndarray) -> np.ndarray:
-        center_x, center_y, width, height = state[:4].ravel()
-        width, height = max(1.0, float(width)), max(1.0, float(height))
+        center_x, center_y, size, ratio = state[:4].ravel()
+        size = max(1.0, float(size))
+        aspect_scale = np.sqrt(max(0.001, float(ratio)))
+        width, height = max(1.0, size * aspect_scale), max(1.0, size / aspect_scale)
         return np.array([center_x - width / 2, center_y - height / 2, width, height], dtype=np.float32)
 
     def initialize(self, box: np.ndarray | tuple[float, float, float, float]) -> None:
@@ -121,6 +124,55 @@ def matching_annotation(video_path: str | Path) -> Path | None:
     """Return the sibling CSV sharing the selected video's basename, when present."""
     candidate = Path(video_path).with_suffix(".csv")
     return candidate if candidate.is_file() else None
+
+
+def background_motion(previous, current, center, size) -> np.ndarray | None:
+    """Fit a rigid previous-to-current transform to background tracks."""
+    mask = np.full(previous.shape, 255, dtype=np.uint8)
+    cv2.rectangle(mask, tuple(np.floor(center - size).astype(int)),
+                  tuple(np.ceil(center + size).astype(int)), 0, -1)
+    points = cv2.goodFeaturesToTrack(previous, 300, 0.01, 8, mask=mask)
+    if points is None or len(points) < 12:
+        return None
+    matched, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None)
+    if matched is None:
+        return None
+    valid = status.ravel().astype(bool) & np.isfinite(matched).all(axis=(1, 2))
+    points, matched = points[valid], matched[valid]
+    if len(points) < 12:
+        return None
+    back, status, _ = cv2.calcOpticalFlowPyrLK(current, previous, matched, None)
+    if back is None:
+        return None
+    valid = status.ravel().astype(bool) & (np.linalg.norm(back - points, axis=2).ravel() <= 1.5)
+    source, target = points[valid, 0], matched[valid, 0]
+    if len(source) < 12:
+        return None
+    _, inliers = cv2.estimateAffinePartial2D(source, target, method=cv2.RANSAC, ransacReprojThreshold=3)
+    if inliers is None or inliers.sum() < 12:
+        return None
+    keep = inliers.ravel().astype(bool)
+    a, b = source[keep], target[keep]
+    a_mean, b_mean = a.mean(axis=0), b.mean(axis=0)
+    u, _, vt = np.linalg.svd((b - b_mean).T @ (a - a_mean))
+    u[:, -1] *= np.sign(np.linalg.det(u @ vt))
+    rotation = u @ vt
+    translation = b_mean - rotation @ a_mean
+    residual = np.linalg.norm(source @ rotation.T + translation - target, axis=1)
+    if (residual <= 3).sum() < max(12, len(source) / 2):
+        return None
+    transform = np.eye(3)
+    transform[:2, :2], transform[:2, 2] = rotation, translation
+    return transform
+
+
+def project_search_center(center, transform, side, frame_shape) -> np.ndarray:
+    projected = (transform @ np.r_[center, 1])[:2]
+    height, width = frame_shape[:2]
+    if (np.isfinite(projected).all() and np.all(projected >= 0)
+            and np.all(projected < [width, height]) and np.linalg.norm(projected - center) <= side / 2):
+        return projected
+    return center
 
 
 class NanoTracker:
@@ -172,12 +224,19 @@ class NanoTracker:
         self.center = np.clip(np.array([x + (width - 1) / 2, y + (height - 1) / 2]), 0, [frame.shape[1], frame.shape[0]])
         self.size = np.clip(np.array([width, height]), 10, [frame.shape[1], frame.shape[0]])
 
-    def track(self, frame: np.ndarray) -> tuple[np.ndarray, float]:
+    def track(self, frame: np.ndarray, motion: np.ndarray | None = None) -> tuple[np.ndarray, float]:
         """Score candidate boxes in a new frame and update the tracked box."""
         context = self.size + CONTEXT_AMOUNT * self.size.sum()
         template_size = np.sqrt(context[0] * context[1])
         scale = EXEMPLAR_SIZE / template_size
-        self.search_box = crop_box(self.center, round(template_size * INSTANCE_SIZE / EXEMPLAR_SIZE))
+        side = round(template_size * INSTANCE_SIZE / EXEMPLAR_SIZE)
+        self.original_search_box = crop_box(self.center, side)
+        self.motion_applied = False
+        if motion is not None:
+            projected = project_search_center(self.center, motion, side, frame.shape)
+            self.motion_applied = projected is not self.center
+            self.center = projected
+        self.search_box = crop_box(self.center, side)
         search = crop(frame, self.search_box, INSTANCE_SIZE, self.mean)
         search_features = self._run_backbone(search)
         cls, loc = self._run_head(self.template, search_features)
@@ -226,6 +285,14 @@ def self_check() -> None:
     assert iou(np.array([0, 0, 10, 10]), np.array([0, 0, 10, 10])) == 1.0
     assert iou(np.array([0, 0, 2, 2]), np.array([3, 3, 2, 2])) == 0.0
 
+    estimator = KalmanBoxEstimator()
+    initial = np.array([10, 20, 40, 10])
+    estimator.initialize(initial)
+    assert np.allclose(estimator.filter.statePost[:4, 0], [30, 25, 20, 4])
+    assert np.allclose(estimator.predict(), initial)
+    posterior = estimator.correct(np.array([20, 20, 36, 16]))
+    assert 36 < posterior[2] < 40 and 10 < posterior[3] < 16
+
 
 def parse_roi(value: str) -> tuple[float, float, float, float]:
     """Parse and validate an ``x,y,width,height`` command-line ROI."""
@@ -262,8 +329,9 @@ class TrackerApp:
         self.annotation_path = tk.StringVar()
         self.show_tracker = tk.BooleanVar(value=True)
         self.show_annotations = tk.BooleanVar(value=True)
-        self.show_estimate = tk.BooleanVar(value=not car4)
+        self.show_estimate = tk.BooleanVar(value=True)
         self.correct_tracker = tk.BooleanVar()
+        self.compensate_motion = tk.BooleanVar(value=False)
         self.threshold = tk.StringVar(value="0.20")
         self.status = tk.StringVar(value="Warming ONNX Runtime…")
         self.capture = None
@@ -299,12 +367,17 @@ class TrackerApp:
         controls.grid(row=2, column=0, columnspan=3, padx=8, pady=4, sticky="ew")
         ttk.Checkbutton(controls, text="Show tracker", variable=self.show_tracker).pack(side="left")
         ttk.Checkbutton(controls, text="Show ground truth", variable=self.show_annotations, command=self.render_frame).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(controls, text="Show estimate", variable=self.show_estimate).pack(side="left", padx=(12, 0))
-        ttk.Checkbutton(controls, text="Correct tracker on disagreement", variable=self.correct_tracker).pack(side="left", padx=(12, 4))
+        ttk.Checkbutton(controls, text="Show Kalman box", variable=self.show_estimate).pack(side="left", padx=(12, 0))
+        correction = ttk.Checkbutton(controls, text="Correct tracker on disagreement", variable=self.correct_tracker)
+        correction.pack(side="left", padx=(12, 4))
         ttk.Label(controls, text="IoU threshold").pack(side="left", padx=(8, 4))
         ttk.Spinbox(controls, from_=0.01, to=0.99, increment=0.01, textvariable=self.threshold, width=5).pack(side="left")
         buttons = ttk.Frame(root)
         buttons.grid(row=3, column=0, columnspan=3, padx=8, pady=4, sticky="e")
+        ttk.Checkbutton(
+            buttons, text="Compensate drone motion", variable=self.compensate_motion,
+            command=lambda: correction.configure(state="disabled" if self.compensate_motion.get() else "normal"),
+        ).pack(side="left", padx=4)
         self.start_button = ttk.Button(buttons, text="Start", command=self.start, state="disabled")
         self.start_button.pack(side="left", padx=4)
         self.pause_button = ttk.Button(buttons, text="Pause", command=self.pause, state="disabled")
@@ -450,6 +523,7 @@ class TrackerApp:
             messagebox.showerror("Annotations or threshold", "Use a valid annotation CSV and an IoU threshold between 0 and 1.")
             return
         self.tracker.initialize(self.first_frame, self.roi)
+        self.previous_gray = cv2.cvtColor(self.first_frame, cv2.COLOR_BGR2GRAY)
         self.estimator = KalmanBoxEstimator()
         self.estimator.initialize(self.roi)
         self.capture.set(cv2.CAP_PROP_POS_FRAMES, 1)
@@ -499,14 +573,20 @@ class TrackerApp:
             return
         started = time.perf_counter()
         estimate = self.estimator.predict()
-        measurement, confidence = self.tracker.track(frame)
-        corrected = should_correct(estimate, measurement, self.correct_tracker.get(), float(self.threshold.get()))
+        enabled = self.compensate_motion.get()
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        motion = background_motion(self.previous_gray, gray, self.tracker.center, self.tracker.size) if enabled else None
+        self.previous_gray = gray
+        measurement, confidence = self.tracker.track(frame, motion)
+        corrected = should_correct(estimate, measurement, self.correct_tracker.get() and not enabled, float(self.threshold.get()))
         if corrected:
             self.tracker.reset(estimate, frame)
         else:
-            self.estimator.correct(measurement)
+            estimate = self.estimator.correct(measurement)
         self.frame_index += 1
         display = frame.copy()
+        if self.tracker.search_box != self.tracker.original_search_box:
+            cv2.rectangle(display, self.tracker.original_search_box, (255, 0, 255), 1)
         cv2.rectangle(display, self.tracker.search_box, (0, 165, 255), 2)
         search_x, search_y, _, _ = self.tracker.search_box
         cv2.putText(display, "search area", (max(0, search_x), max(18, search_y - 6)),
@@ -514,12 +594,13 @@ class TrackerApp:
         if self.show_tracker.get():
             draw_box(display, measurement, (0, 255, 0), f"track {confidence:.2f}")
         if self.show_estimate.get():
-            draw_box(display, estimate, (0, 255, 255), "estimate")
+            draw_box(display, estimate, (0, 255, 255), "Kalman")
         truth = self.annotations.get(self.frame_index)
         truth_overlay = (truth, f"truth IoU {iou(measurement, truth):.2f}") if truth is not None else None
         elapsed = time.perf_counter() - started
+        motion_status = "off" if not enabled else "applied" if self.tracker.motion_applied else "skipped"
         suffix = " corrected" if corrected else ""
-        cv2.putText(display, f"FPS {1 / elapsed:.1f}{suffix}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+        cv2.putText(display, f"FPS {1 / elapsed:.1f}{suffix} | motion {motion_status}", (10, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
         self.show_frame(display, truth_overlay)
         self.root.after(1, self.track_next)
 

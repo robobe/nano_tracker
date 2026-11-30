@@ -5,8 +5,10 @@
 | Tracker result | Green | `(0, 255, 0)` | NanoTracker’s predicted target box on the current frame. On frame 0, this is the initial target box. |
 | Ground truth | Blue | `(255, 0, 0)` | The annotation for the current frame from the CSV. The **Show ground truth** checkbox controls this overlay. |
 | Search area | Orange | `(0, 165, 255)` | The square crop NanoTracker used to look for the target on the current frame. The first search runs on frame 1. |
+| Original search area | Magenta | `(255, 0, 255)` | Where the search crop would have been before drone-motion compensation. Shown when compensation moves the crop. |
+| Kalman estimate | Yellow | `(0, 255, 255)` | The filtered box after incorporating the current tracker result, or the prediction if the result is rejected. **Show Kalman box** controls this overlay. |
 
-The optional Kalman estimate uses yellow `(0, 255, 255)` and is hidden by default in Car4 mode.
+The Kalman filter tracks the box center, square root of its area, and width-to-height ratio, plus a per-frame velocity for each. It reconstructs the width as `size × sqrt(ratio)` and the height as `size / sqrt(ratio)`.
 
 ## How NanoTracker sizes and positions the crop
 
@@ -27,6 +29,22 @@ NanoTracker scores candidate target boxes inside this crop, then updates its cen
 
 ## Car4 example
 
-Frame 0 in [car4.csv](../data/car4.csv) provides the initial box `(795, 489, 25, 45)`. The center is `(807, 511)`, the context is `35`, and the template side is `sqrt(60 × 80) ≈ 69.28` pixels. The first search side rounds to `139` pixels. On frame 1, the orange box is **`(737, 441, 139, 139)`** in source-video pixels.
+Frame 0 in [car4.csv](../data/car4.csv) provides the initial box `(795, 489, 25, 45)`. The center is `(807, 511)`, the context is `35`, and the template side is `sqrt(60 × 80) ≈ 69.28` pixels. The first search side rounds to `139` pixels. With compensation off, the orange box on frame 1 is **`(737, 441, 139, 139)`** in source-video pixels.
+
+## Drone-motion compensation
+
+Drone-motion compensation starts off in Car4. Use **Compensate drone motion** to enable it. The GUI estimates how background points moved from the previous frame to the current frame. It excludes the tracked object and its immediate surroundings, filters optical-flow matches, and fits a rigid 2D transform from the inliers.
+
+In homogeneous coordinates the mapping is `[x′, y′, 1] = H × [x, y, 1]`, with column vectors:
+
+```text
+H = [ cos θ  −sin θ  tx ]
+    [ sin θ   cos θ  ty ]
+    [ 0       0      1  ]
+```
+
+For example, a 90° rotation about the origin followed by translation `(100, 20)` maps a center at `(30, 40)` to `(60, 50)`. A 60-pixel search crop would move from top-left `(0, 10)` to `(30, 20)` geometrically. That shift exceeds half the crop side, so the GUI would reject it and keep the original position. Smaller accepted shifts move the orange crop without resizing or rotating it.
+
+Weak fits, projections outside the frame, and shifts greater than half the search side fall back to the original center. The estimate represents apparent background motion in image pixels. Drone translation can cause parallax, and zoom can leave residual motion. Kalman correction is disabled while compensation is enabled.
 
 See the [GUI implementation](../examples/nanotracker_gui.py) for the crop and overlay code.
