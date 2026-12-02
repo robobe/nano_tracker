@@ -2,6 +2,8 @@
 
 NanoTrack V3 single-object tracking library and local-video demos for Python. Supports RK3566 NPU inference and ONNX Runtime CPU/CUDA inference.
 
+For an overview of the FEARTracker + Kalman + YOLO recovery example, see the [FEARTracker edge debug guide](docs/feartracker-edge-debug.md).
+
 ## Overview
 
 - Select an object by drawing a box in a video demo or passing its box and OpenCV frame to the Python library.
@@ -226,6 +228,7 @@ These checks do not validate real model inference or RK3566 hardware. With a sep
 - [Python usage](docs/usage.md) — annotation GUI workflow; see the command/dependency corrections above.
 - [How NanoTrack works](docs/how-nanotrack-works.md) — models and matching explained.
 - [FEARTracker example](docs/feartracker-example.md) — external setup, simple run, and frame-by-frame debug controls.
+- [FEARTracker edge debug guide](docs/feartracker-edge-debug.md) — pipeline flow, loss/recovery decisions, overlays, controls, and logs.
 - [NCNN Python tutorial](docs/ncnn-python-tutorial.md) — standalone image classification example.
 - [Radxa Zero 3W RKNN setup](docs/radxa-zero3w-rknn.md) — NPU setup and model conversion. Its legacy `nanotracker_gui.py --engine rknn` runner commands do not match the current entry point; use `nanotracker-demo /path/to/video.mp4 --engine rk3566` with a display. The packaged demo has no headless option.
 
