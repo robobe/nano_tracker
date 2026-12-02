@@ -1,0 +1,567 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+import cv2
+
+from examples.edge_debug import Replay
+from nanotracker.camera_motion import CameraPose, estimate_motion, map_box
+from nanotracker.edge import Detection, EdgeTracker, _Frame, _History, _motion_gate
+from nanotracker.edge_diagnostics import EdgeLog
+from nanotracker.types import BoundingBox
+
+
+BOX = BoundingBox(20, 20, 12, 16)
+SEED = Detection(BOX, 3, 1.0)
+IMAGE = np.zeros((64, 64, 3), dtype=np.uint8)
+
+
+class FakeTracker:
+    def init(self, image, box):
+        self.box = box
+
+    def update(self, image, *, search_box):
+        return self.box, .99
+
+    def appearance_similarity(self, image, box):
+        return .90
+
+
+class SlowProcessTracker(FakeTracker):
+    def update(self, image, *, search_box):
+        time.sleep(30)
+
+
+def empty_detector(_):
+    return []
+
+
+def slow_model_factory():
+    return SlowProcessTracker(), empty_detector
+
+
+class EdgeTests(unittest.TestCase):
+    def wait_for(self, predicate):
+        deadline = time.monotonic() + 2
+        while not predicate():
+            if time.monotonic() > deadline:
+                self.fail("The worker did not reach the expected state")
+            time.sleep(.001)
+
+    def test_pending_frames_do_not_wait_for_inference(self):
+        entered, release = threading.Event(), threading.Event()
+        processed = []
+
+        class SlowTracker(FakeTracker):
+            def update(self, image, *, search_box):
+                processed.append(int(image[0, 0, 0]))
+                entered.set()
+                release.wait(2)
+                return super().update(image, search_box=search_box)
+
+        def detect(image):
+            processed.append(int(image[0, 0, 0]))
+            return []
+
+        with EdgeTracker(SlowTracker(), detect, freshness_seconds=.2) as edge:
+            try:
+                edge.submit(0, 0., IMAGE, seed=SEED)
+                self.wait_for(lambda: edge._snapshot is not None)
+                edge.submit(1, 1 / 30, np.full_like(IMAGE, 1))
+                self.assertTrue(entered.wait(1))
+                results = [edge.submit(i, i / 30, np.full_like(IMAGE, i)) for i in range(2, 13)]
+                self.assertEqual([r.frame_id for r in results], list(range(2, 13)))
+                self.assertEqual(processed, [1])
+                self.assertTrue(all(r.measurement_frame == 0 for r in results))
+                self.assertEqual(results[-1].status, "lost")
+                self.assertIsNotNone(results[-1].box)
+            finally:
+                release.set()
+            self.wait_for(lambda: processed == [1, 12])
+
+    def test_replay_applies_historical_measurement_at_capture_time(self):
+        seed = _Frame(0, 0., IMAGE)
+        older = _Frame(1, .03, IMAGE)
+        newer = _Frame(2, .08, IMAGE)
+        left = BOX._replace(x=21)
+        right = BOX._replace(x=26)
+        ordered = _History(seed, BOX, 1)
+        delayed = _History(seed, BOX, 1)
+        ordered.add(older, left)
+        ordered.add(newer, right)
+        delayed.add(newer, right)
+        delayed.add(older, left)
+        delayed.add(older, right)
+        np.testing.assert_allclose(ordered.latest.predict(.1).mean, delayed.latest.predict(.1).mean)
+        np.testing.assert_allclose(ordered.latest.predict(.1).covariance, delayed.latest.predict(.1).covariance)
+        delayed.add(_Frame(3, 2., IMAGE), right)
+        self.assertEqual(len(delayed.events), 1)
+        delayed.add(_Frame(4, .5, IMAGE), left)
+        self.assertEqual(len(delayed.events), 1)
+
+    def test_selection_invalidates_in_flight_detection(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def detect(_):
+            entered.set()
+            release.wait(2)
+            return [SEED]
+
+        with EdgeTracker(FakeTracker(), detect, freshness_seconds=.10) as edge:
+            try:
+                edge.submit(0, 0., IMAGE, seed=SEED)
+                self.wait_for(lambda: edge._snapshot is not None)
+                edge.submit(1, .2, IMAGE)
+                self.assertTrue(entered.wait(1))
+                edge.submit(2, .23, IMAGE, seed=SEED)
+            finally:
+                release.set()
+            self.wait_for(lambda: edge._snapshot is not None)
+            self.assertEqual(edge.submit(3, .26, IMAGE).measurement_frame, 2)
+
+    def test_yolo_runs_only_when_lost_and_ambiguous_recovery_coasts(self):
+        detections = [SEED]
+        pixels = IMAGE.copy()
+        pixels[:, :, 0] = np.arange(64)
+        pixels[:, :, 1] = np.arange(64)[:, None]
+
+        score = .1
+
+        class FailingTracker(FakeTracker):
+            def update(self, image, *, search_box):
+                return BOX, score
+
+        detector_calls = []
+
+        def detect(crop):
+            detector_calls.append(True)
+            left, top = map(int, crop[0, 0, :2])
+            return [Detection(d.box._replace(x=d.box.x-left, y=d.box.y-top), d.class_id, d.score)
+                    for d in detections]
+
+        with EdgeTracker(FailingTracker(), detect, freshness_seconds=.25) as edge:
+            self.assertEqual(edge.submit(0, 0., IMAGE).status, "acquiring")
+            edge.submit(1, .03, IMAGE, seed=SEED)
+            self.wait_for(lambda: edge._snapshot is not None)
+            edge.submit(2, .06, IMAGE)
+            self.wait_for(lambda: edge._snapshot.rejections == 1)
+            self.assertEqual(edge.submit(3, .09, IMAGE).status, "coasting")
+            self.wait_for(lambda: edge._snapshot.rejections == 2)
+            self.assertEqual(detector_calls, [])
+
+            detections.append(Detection(BOX._replace(x=22), 3, .86))
+            self.assertEqual(edge.submit(4, .12, pixels).status, "lost")
+            self.wait_for(lambda: edge._snapshot.rejections == 3)
+            self.assertEqual(detector_calls, [True])
+            self.assertEqual(edge.submit(5, .15, IMAGE).measurement_frame, 1)
+            self.wait_for(lambda: edge._snapshot.rejections == 4)
+            detections.pop()
+            edge.submit(6, .18, pixels)
+            self.wait_for(lambda: edge._snapshot.frame_id == 6)
+            np.testing.assert_allclose(edge._snapshot.state.box, BOX)
+            score = .99
+            self.assertEqual(edge.submit(7, .21, IMAGE).status, "lost")
+            self.wait_for(lambda: edge.last_outcome.frame_id == 7)
+            self.assertEqual(edge.last_outcome.engine, "nanotracker")
+            self.assertEqual(edge._snapshot.confirmations, 1)
+            edge.submit(8, .24, IMAGE)
+            self.wait_for(lambda: edge.last_outcome.frame_id == 8)
+            self.assertEqual(edge.last_outcome.engine, "nanotracker")
+            self.assertEqual(edge.submit(9, .27, IMAGE).status, "tracking")
+            self.assertEqual(detector_calls, [True, True])
+
+    def test_appearance_verified_yolo_match_reseeds_nanotracker(self):
+        class RecordingTracker(FakeTracker):
+            def __init__(self):
+                self.initialized_boxes = []
+                self.score = .1
+
+            def init(self, image, box):
+                super().init(image, box)
+                self.initialized_boxes.append(box)
+
+            def update(self, image, *, search_box):
+                return self.box, self.score
+
+        tracker = RecordingTracker()
+
+        def centered_detection(crop):
+            height, width = crop.shape[:2]
+            box = BoundingBox((width - BOX.width) / 2, (height - BOX.height) / 2,
+                              BOX.width, BOX.height)
+            return [Detection(box, SEED.class_id, .86)]
+
+        with EdgeTracker(tracker, centered_detection, freshness_seconds=.4) as edge:
+            edge.submit(0, 0., IMAGE, seed=SEED)
+            self.wait_for(lambda: edge._snapshot is not None)
+            edge.submit(1, .03, IMAGE)
+            self.wait_for(lambda: edge._snapshot.rejections == 1)
+            edge.submit(2, .06, IMAGE)
+            self.wait_for(lambda: edge._snapshot.rejections == 2)
+            edge.submit(3, .09, IMAGE)
+            self.wait_for(lambda: edge.last_outcome.frame_id == 3)
+            self.assertTrue(edge.last_outcome.accepted)
+            self.assertEqual(edge.last_outcome.engine, "yolo")
+            self.assertEqual(len(tracker.initialized_boxes), 2)
+            self.assertTrue(tracker.initialized_boxes[1].width > 0)
+
+    def test_unique_high_confidence_detection_can_pass_lower_appearance(self):
+        class LowAppearanceTracker(FakeTracker):
+            def appearance_similarity(self, image, box):
+                return .43
+
+        pixels = IMAGE.copy()
+        pixels[:, :, 0] = np.arange(64)
+        pixels[:, :, 1] = np.arange(64)[:, None]
+        detection = Detection(BOX._replace(x=5, y=3), SEED.class_id, .77)
+        with EdgeTracker(LowAppearanceTracker(), lambda _: [detection],
+                         freshness_seconds=.2) as edge:
+            state = _History(_Frame(0, 0., pixels), BOX, 1).latest
+            details = {}
+            candidate = edge._recover(pixels, SEED.class_id, state, details)
+            self.assertEqual(candidate, BOX)
+            self.assertEqual(details["reason"], "accepted_unique_high_confidence_detection")
+
+    def test_strong_appearance_can_recover_candidate_outside_motion_gate(self):
+        candidate = BoundingBox(33, 20, 4, 2)
+        self.assertFalse(_motion_gate(_History(_Frame(0, 0., IMAGE), BOX, 1).latest, candidate))
+        detection = Detection(candidate._replace(x=18, y=3), SEED.class_id, .65)
+        with EdgeTracker(FakeTracker(), lambda _: [detection], freshness_seconds=.2) as edge:
+            predicted = _History(_Frame(0, 0., IMAGE), BOX, 1).latest
+            details = {}
+            self.assertEqual(edge._recover(IMAGE, SEED.class_id, predicted, details), candidate)
+            self.assertEqual(details["detections"][0]["reason"], "appearance_overrode_motion_gate")
+
+    def test_camera_motion_estimates_rigid_transform_and_rejects_low_texture(self):
+        gray = np.random.default_rng(2).integers(0, 256, (180, 320), dtype=np.uint8)
+        expected = cv2.getRotationMatrix2D((160, 90), 3., 1.)
+        expected[:, 2] += [9., -4.]
+        moved = cv2.warpAffine(gray, expected, (320, 180))
+        matrix, inliers, reason = estimate_motion(gray, moved, BOX, BOX, 80)
+        self.assertEqual(reason, "accepted")
+        self.assertGreaterEqual(inliers, 12)
+        np.testing.assert_allclose(matrix[:2, :2], expected[:, :2], atol=.01)
+        np.testing.assert_allclose(matrix[:2, 2], expected[:, 2], atol=1.)
+        self.assertEqual(estimate_motion(np.zeros_like(gray), moved, None, None, 80)[2], "low_texture")
+
+    def test_camera_pose_preserves_size_and_places_delayed_measurement_in_history(self):
+        pose = CameraPose(1, .1, np.array([[0., -1., 100.], [1., 0., 10.], [0., 0., 1.]]))
+        placed = map_box(BOX, pose)
+        seed = _Frame(0, 0., None)
+        history = _History(seed, BOX, 1.)
+        history.add(_Frame(2, .2, None, pose), placed)
+        history.add(_Frame(1, .1, None), BOX)
+        np.testing.assert_allclose(history.latest.mean[4:6], (0., 0.), atol=1e-12)
+        np.testing.assert_allclose(history.latest.in_frame(pose).box, placed)
+        history.latest.mean[4:6] = (10., 0.)
+        projected = history.latest.predict(.3).in_frame(pose)
+        np.testing.assert_allclose(projected.mean[4:6], (0., 10.))
+        np.testing.assert_allclose(projected.box[2:], BOX[2:])
+
+    def test_camera_fit_does_not_block_submit_and_reseed_discards_old_pose(self):
+        entered, release = threading.Event(), threading.Event()
+        events = []
+        matrix = np.eye(3)
+        matrix[0, 2] = 5
+
+        def slow_fit(*args):
+            entered.set()
+            release.wait(2)
+            return matrix.copy(), 20, "accepted"
+
+        class Log:
+            def emit(self, event, **fields):
+                if event == "camera_motion":
+                    events.append(fields)
+
+        with patch("nanotracker.camera_motion.estimate_motion", side_effect=slow_fit), EdgeTracker(
+            FakeTracker(), empty_detector, camera_compensation=True, log=Log(),
+        ) as edge:
+            try:
+                edge.submit(0, 0., IMAGE, seed=SEED)
+                self.wait_for(lambda: bool(events) and edge.idle)
+                edge.submit(1, .1, IMAGE)
+                self.assertTrue(entered.wait(1))
+                result = edge.submit(2, .2, IMAGE)
+                self.assertEqual(result.frame_id, 2)
+                self.assertFalse(release.is_set())
+                edge.submit(3, .3, IMAGE, seed=SEED)
+            finally:
+                release.set()
+            self.wait_for(lambda: any(e["frame_id"] == 3 for e in events) and edge.idle)
+            self.assertIsNone(edge._camera_motion.pose())
+            edge.submit(5, .8, IMAGE)
+            self.wait_for(lambda: any(e["frame_id"] == 5 for e in events))
+            self.assertEqual(events[-1]["reason"], "stale_pair")
+
+    def test_kalman_area_changes_at_fixed_aspect_ratio(self):
+        state = _History(_Frame(0, 0., IMAGE), BoundingBox(20, 30, 20, 10), 1).latest
+        np.testing.assert_allclose(state.mean, [30, 35, 200, 2, 0, 0, 0])
+        self.assertEqual(state.covariance.shape, (7, 7))
+        state.mean[4:] = (5, -3, 100)
+
+        predicted = state.predict(2.)
+        np.testing.assert_allclose(predicted.mean, [40, 29, 400, 2, 5, -3, 100])
+        self.assertAlmostEqual(predicted.box.width * predicted.box.height, 400)
+        self.assertAlmostEqual(predicted.box.width / predicted.box.height, 2)
+
+        corrected = predicted.correct(BoundingBox(30, 19, 20, 20))
+        self.assertLess(corrected.mean[3], predicted.mean[3])
+        self.assertEqual(corrected.predict(3.).mean[3], corrected.mean[3])
+
+        state.mean[6] = -200
+        self.assertGreater(state.predict(2.).box.width, 0)
+        self.assertEqual(state.predict(2.).mean[6], 0)
+
+    def test_motion_gate_checks_predicted_box_size(self):
+        state = _History(_Frame(0, 0., IMAGE), BOX, 1).latest
+        wrong_size = BOX._replace(width=40, height=40)
+        self.assertFalse(_motion_gate(state, wrong_size))
+
+    def test_yolo_crop_grows_with_covariance_and_clips_at_frame_edges(self):
+        crops = []
+        pixels = np.zeros((120, 160, 3), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(160)
+        pixels[:, :, 1] = np.arange(120)[:, None]
+
+        def detect(crop):
+            crops.append((tuple(crop[0, 0, :2]), crop.shape[:2]))
+            return []
+
+        with EdgeTracker(FakeTracker(), detect, freshness_seconds=.2) as edge:
+            state = _History(_Frame(0, 0., pixels), BOX, 1).latest
+            edge._recover(pixels, 3, state)
+            initial_height, initial_width = crops[-1][1]
+            edge._recover(pixels, 3, state.predict(.25))
+            self.assertGreater(crops[-1][1][0], initial_height)
+            self.assertGreater(crops[-1][1][1], initial_width)
+            edge._recover(pixels, 3, state.predict(10))
+            self.assertLessEqual(crops[-1][1][0], 42)
+            self.assertLessEqual(crops[-1][1][1], 56)
+            at_edge = _History(_Frame(0, 0., pixels), BOX._replace(x=0, y=0), 1).latest
+            edge._recover(pixels, 3, at_edge)
+            self.assertEqual(crops[-1][0], (0, 0))
+            offscreen = _History(_Frame(0, 0., pixels), BOX._replace(x=-100), 1).latest
+            self.assertIsNone(edge._recover(pixels, 3, offscreen))
+            self.assertEqual(len(crops), 4)
+
+    def test_yolo_recovery_crop_extends_in_kalman_motion_direction(self):
+        pixels = np.zeros((400, 400, 3), dtype=np.uint8)
+        target = BoundingBox(180, 180, 12, 16)
+        predicted = _History(_Frame(0, 0., pixels), target, 1).latest
+        predicted.mean[4] = 100
+        predicted.mean[5] = -40
+        with EdgeTracker(FakeTracker(), empty_detector, freshness_seconds=.2) as edge:
+            details = {}
+            edge._recover(pixels, 3, predicted, details)
+            left, top, width, height = details["search_crop"]
+            self.assertEqual((left, top + height), (180, 196))
+            self.assertEqual(details["search_velocity"], (100., -40.))
+            np.testing.assert_allclose(details["search_lead"], (24., 16.))
+
+            predicted.mean[4:6] *= -1
+            edge._recover(pixels, 3, predicted, details)
+            left, top, width, height = details["search_crop"]
+            self.assertEqual((left + width, top), (192, 180))
+
+    def test_yolo_retries_around_recent_motion_gate_rejection(self):
+        seed = Detection(BoundingBox(100, 100, 12, 16), 3, 1.)
+        hint = BoundingBox(60, 100, 12, 16)
+        pixels = np.zeros((200, 200, 3), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(200)
+        pixels[:, :, 1] = np.arange(200)[:, None]
+        crops = []
+
+        class TurningTracker(FakeTracker):
+            def update(self, image, *, search_box):
+                return hint, .99
+
+        def detect(crop):
+            left, top = map(int, crop[0, 0, :2])
+            crops.append((left, top))
+            if not left <= hint.x < left + crop.shape[1]:
+                return []
+            local = hint._replace(x=hint.x - left, y=hint.y - top)
+            return [Detection(local, seed.class_id, .85)]
+
+        with EdgeTracker(TurningTracker(), detect) as edge:
+            for frame_id in range(4):
+                edge.submit(frame_id, frame_id * .03, pixels, seed=seed if frame_id == 0 else None)
+                self.wait_for(lambda f=frame_id: edge.last_outcome is not None
+                              and edge.last_outcome.frame_id == f)
+            self.assertEqual(len(crops), 2)
+            self.assertEqual(edge.last_outcome.handoff_box, hint)
+            self.assertEqual(edge.last_outcome.reason, "awaiting_nanotracker_confirmation")
+
+    def test_stall_boundary_and_process_reseed(self):
+        with patch("nanotracker.edge.monotonic", return_value=0.) as clock, EdgeTracker(
+            inference_factory=slow_model_factory,
+        ) as edge:
+            # Keep the parent scheduler and process deadline on the same monotonic clock.
+            clock.side_effect = time.monotonic
+            edge.submit(0, 0., IMAGE, seed=SEED)
+            self.wait_for(lambda: edge.last_outcome is not None)
+            self.assertTrue(edge.last_outcome.accepted)
+            with patch("nanotracker.edge_config.INFERENCE_STALL_SECONDS", 1.0):
+                edge.submit(1, .03, IMAGE)
+                self.wait_for(lambda: not edge.idle and edge._inference is not None)
+                started = edge._inference[0]
+                clock.side_effect = None
+                clock.return_value = started + .999
+                self.assertNotEqual(edge.submit(2, .06, IMAGE).status, "stalled")
+                clock.return_value = started + 1.
+                self.assertEqual(edge.submit(3, .09, IMAGE).status, "stalled")
+                clock.side_effect = time.monotonic
+                self.wait_for(lambda: edge.last_outcome.reason == "inference_stalled")
+            self.assertEqual(edge.submit(4, .12, IMAGE).status, "acquiring")
+            edge.submit(5, .15, IMAGE, seed=SEED)
+            self.wait_for(lambda: edge.last_outcome.frame_id == 5)
+            self.assertTrue(edge.last_outcome.accepted)
+
+    def test_jsonl_recovery_trace(self):
+        def detect(crop):
+            height, width = crop.shape[:2]
+            box = BOX._replace(x=(width - BOX.width) / 2, y=(height - BOX.height) / 2)
+            return [Detection(box, SEED.class_id, SEED.score)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "trace.jsonl")
+            with EdgeLog(path, backend="test", models={}) as log, EdgeTracker(
+                FakeTracker(), detect, freshness_seconds=.10, log=log,
+            ) as edge:
+                for frame_id, timestamp in enumerate((0., .2, .23)):
+                    result = edge.submit(frame_id, timestamp, IMAGE,
+                                         seed=SEED if frame_id == 0 else None)
+                    self.wait_for(lambda: edge.last_outcome is not None
+                                  and edge.last_outcome.frame_id == frame_id)
+                    if frame_id == 1:
+                        self.assertEqual(edge.last_outcome.engine, "yolo")
+                        self.assertIsNotNone(edge.last_outcome.yolo_search_crop)
+                        self.assertIsNotNone(edge.last_outcome.handoff_box)
+                    if frame_id == 2:
+                        self.assertEqual(edge.last_outcome.handoff_count, 1)
+                self.assertEqual(result.status, "lost")
+                self.assertEqual(edge.submit(3, .26, IMAGE).status, "lost")
+                self.wait_for(lambda: edge.last_outcome.frame_id == 3)
+                self.assertEqual(edge.submit(4, .29, IMAGE).status, "tracking")
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+        decisions = {r["frame_id"]: r for r in records if r["event"] == "measurement_decision"}
+        self.assertEqual(decisions[1]["reason"], "awaiting_nanotracker_confirmation")
+        self.assertIn("search_crop", decisions[1])
+        self.assertEqual(decisions[2]["tracker_box"], list(BOX))
+        self.assertEqual(decisions[2]["engine"], "nanotracker")
+        self.assertEqual(decisions[2]["reason"], "awaiting_more_confirmations")
+        self.assertEqual(records[0]["event"], "run_started")
+        self.assertEqual([r["sequence"] for r in records], list(range(1, len(records) + 1)))
+
+    def test_slow_log_writer_does_not_block_submission(self):
+        entered, release = threading.Event(), threading.Event()
+        dumps = json.dumps
+
+        def slow_dumps(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return dumps(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "nanotracker.edge_config.LOG_QUEUE_CAPACITY", 2,
+        ), patch("nanotracker.edge_diagnostics.json.dumps", side_effect=slow_dumps):
+            path = Path(directory, "trace.jsonl")
+            with EdgeLog(path, backend="test", models={}) as log, EdgeTracker(
+                FakeTracker(), empty_detector, log=log,
+            ) as edge:
+                try:
+                    self.assertTrue(entered.wait(1))
+                    self.assertEqual([edge.submit(i, i / 30, IMAGE).frame_id for i in range(20)],
+                                     list(range(20)))
+                    self.assertFalse(release.is_set())
+                    self.assertGreater(log._dropped, 0)
+                finally:
+                    release.set()
+                self.wait_for(lambda: log._queue.empty())
+                log.emit("test_marker")
+            records = [json.loads(line) for line in path.read_text().splitlines()]
+        self.assertGreater(records[-1]["dropped_records"], 0)
+
+    def test_replay_pause_step_and_rearm_on_confirmed_tracking(self):
+        class Capture:
+            reads = 0
+
+            def read(self):
+                self.reads += 1
+                return True, np.full_like(IMAGE, self.reads)
+
+            def get(self, prop):
+                return 30 if prop == cv2.CAP_PROP_FPS else (self.reads - 1) * 1000 / 30
+
+        entered, release = threading.Event(), threading.Event()
+
+        class ReplayTracker(FakeTracker):
+            def update(self, image, *, search_box):
+                value = image[0, 0, 0]
+                if value == 2:
+                    entered.set()
+                    release.wait(2)
+                return BOX, .1 if value in (2, 3, 9, 10) else .99
+
+        capture = Capture()
+        def centered_detection(crop):
+            height, width = crop.shape[:2]
+            box = BoundingBox((width - BOX.width) / 2, (height - BOX.height) / 2,
+                              BOX.width, BOX.height)
+            return [Detection(box, SEED.class_id, .86)]
+
+        with EdgeTracker(ReplayTracker(), centered_detection) as edge:
+            replay = Replay(capture, edge, SEED.class_id)
+            replay.pause()
+            with patch("examples.edge_debug.cv2.selectROI", return_value=BOX):
+                replay.advance(step=True, seed_next=True)
+            self.wait_for(lambda: edge.idle)
+            replay.tick(0)
+            try:
+                replay.advance(step=True)
+                self.assertTrue(entered.wait(1))
+                replay.advance(step=True)
+                self.assertEqual(capture.reads, 2)
+            finally:
+                release.set()
+            self.wait_for(lambda: edge.idle)
+            replay.tick(0)
+            self.assertIn("low_tracker_score", replay.message)
+            replay.resume()
+            replay.advance()
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.assertTrue(replay.paused)
+            self.assertEqual(capture.reads, 4)
+            replay.tick(replay.next_due + 1)
+            self.assertEqual(capture.reads, 4)
+            replay.advance(step=True)
+            self.wait_for(lambda: edge.idle)
+            replay.tick(0)
+            self.assertEqual(capture.reads, 5)
+            replay.resume()
+            replay.advance()
+            self.assertFalse(replay.paused)
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.assertEqual(replay.result.status, "lost")
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.assertEqual(replay.result.status, "tracking")
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.wait_for(lambda: edge.idle)
+            replay.advance()
+            self.assertTrue(replay.paused)
+
+
+if __name__ == "__main__":
+    unittest.main()

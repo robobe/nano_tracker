@@ -4,7 +4,9 @@ NanoTrack V3 single-object tracking library and local-video demos for Python. Su
 
 ## Overview
 
-Initialize a target from a box in the first video frame, then track its position and confidence in subsequent frames. The library is intended for Python applications processing OpenCV images; the demos provide interactive video playback and ROI selection. Tracking runs locally once dependencies and models are installed.
+- Select an object by drawing a box in a video demo or passing its box and OpenCV frame to the Python library.
+- Track the selected object locally with NanoTrack V3 and read its bounding box and confidence score.
+- For live video, use the edge pipeline to publish a result for every input frame while inference runs in the background. A Kalman filter predicts the box between measurements, and VisDrone YOLO helps recover a lost target.
 
 ## Features
 
@@ -23,6 +25,7 @@ Initialize a target from a box in the first video frame, then track its position
 - Base dependencies: NumPy, OpenCV, and PyYAML (installed by `uv sync`).
 - RK3566: a compatible board, enabled NPU/driver, and a matching ARM64 RKNN Toolkit Lite2 wheel.
 - ONNX CPU: separately installed `onnxruntime`. CUDA requires a compatible ONNX Runtime GPU installation and NVIDIA driver.
+- The edge video debugger also uses Ultralytics, PyTorch, ONNX, and a local VisDrone detector model. [Edge pipeline requirements](docs/edge-video-tracking-pipeline-plan.md#requirements)
 - Interactive demos require a graphical display and OpenCV GUI support. The annotation GUI and sequence converter also need Tkinter; the converter needs FFmpeg with H.264 encoding support.
 
 ## Installation
@@ -94,9 +97,28 @@ finally:
 
 Use `nanotracker.version()` or `NanoTracker.version()` to read the installed version. Catch `NanoTrackerError` for library errors, including missing models, unavailable engines, invalid images, tracking before initialization, and inference failures. Invalid boxes raise `ValueError`; a constructor engine that is not an `Engine` value raises `TypeError`.
 
+### Edge video pipeline
+
+`nanotracker.edge.EdgeTracker` returns a timestamped result per input frame while NanoTracker runs asynchronously. Submit a selected box to initialize tracking. When the target is lost, VisDrone YOLO searches only the crop around the Kalman prediction. The bounded crop extends in the direction of Kalman velocity. At a steady 30 FPS input, the result stream runs at 30 Hz. See the [edge pipeline design and integration example](docs/edge-video-tracking-pipeline-plan.md).
+
+With Ultralytics and local VisDrone weights available, run the recorded-video debugger. Use the class ID for the selected object in your detector’s label map.
+
+```bash
+uv run --no-sync python examples/edge_debug.py --input data/car1.mp4 --engine onnx_cuda \
+  --weights models/visdrone/yolo11s-visdrone.onnx --class-id 3 --camera-compensation
+```
+
+Camera compensation estimates background translation and rotation on a separate worker. The red box uses the latest completed camera pose, and the magenta arrow shows estimated target motion relative to the background. Library callers can opt in with `EdgeTracker(camera_compensation=True)`.
+
+Select the target on the first frame. **Space** pauses or continues, **N** steps one frame and waits for its inference outcome, and **R** selects a new seed while paused. The red box shows the Kalman estimate and the orange box shows NanoTracker's raw result. When YOLO runs, its magenta search crop and arrow show the search region and motion direction; its selected match is yellow, NanoTracker confirmations are cyan, and resumed tracking is green. The on-frame outcome identifies the engine and handoff decision. Playback pauses automatically on tracking loss. Each inference decision logs NanoTracker's raw `tracker_box` to the timestamped JSON Lines trace under `build/`.
+
+In VS Code, choose **Tasks: Run Task → Debug Car1 YOLO-Nano Handoff (CUDA)** to launch with CUDA NanoTracker, the downloaded VisDrone model, and camera compensation enabled.
+
 ### Annotation GUI
 
-The search crop is orange during normal tracking and cyan when guided by Kalman during recovery. Drone-motion compensation starts off. Enable it with **Compensate drone motion**. When compensation moves the crop, a magenta outline shows its original position. See the [search-area and overlay guide](docs/nanotracker-search-area.md).
+The search crop is orange during normal tracking and cyan when guided by Kalman during recovery. Drone-motion compensation starts off. Enable it with **Compensate drone motion**. When compensation moves the crop, a magenta outline shows its original position. Recovery checks candidates against the original target and a recent appearance reference. See the [search-area and overlay guide](docs/nanotracker-search-area.md).
+
+Choose **Tasks: Run Task → Run Car1 Tracking GUI** to open the full 877-frame UAV123 10 FPS Car1 sequence using CUDA. Draw a box around the car on frame 0 and press **Start**. You can choose `data/car1.csv` for the ground-truth overlay after selecting the initial box.
 
 In VS Code, choose **Tasks: Run Task → Run Car4 Tracking GUI** to play the bundled video using CUDA. The GUI takes the initial box from frame 0 of [car4.csv](data/car4.csv) and starts tracking automatically. The tracker box is green, ground truth is blue, and the Kalman-filtered box is yellow. Use the **Bounding box overlays** legend to toggle each box during playback or while paused.
 

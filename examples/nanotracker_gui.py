@@ -18,6 +18,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from nanotracker.camera_motion import background_motion
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT / "models" / "nanotrackv3"
@@ -32,6 +34,7 @@ STRIDE = 16  # Input pixels represented by one output cell.
 WINDOW_INFLUENCE = 0.455  # Bias toward locations near the previous target.
 KALMAN_MIN_SCORE = 0.9
 KALMAN_MIN_APPEARANCE = 0.65
+KALMAN_MIN_RECENT_APPEARANCE = 0.75
 APPEARANCE_CHECK_INTERVAL = 3
 PENALTY_K = 0.138  # Penalize abrupt scale or aspect-ratio changes.
 LR = 0.348  # Update rate for the tracked box.
@@ -114,6 +117,14 @@ class KalmanBoxEstimator:
     def predict(self) -> np.ndarray:
         return self._box(self.filter.predict())
 
+    def center_nis(self, measurement: np.ndarray) -> float:
+        """Measure the center residual relative to its predicted covariance."""
+        h = self.filter.measurementMatrix[:2]
+        r = self.filter.measurementNoiseCov[:2, :2]
+        residual = self._state(measurement)[:2] - (h @ self.filter.statePre).ravel()
+        covariance = h @ self.filter.errorCovPre @ h.T + r
+        return float(residual @ np.linalg.solve(covariance, residual))
+
     def correct(self, measurement: np.ndarray) -> np.ndarray:
         return self._box(self.filter.correct(self._state(measurement).reshape(4, 1)))
 
@@ -127,46 +138,6 @@ def matching_annotation(video_path: str | Path) -> Path | None:
     """Return the sibling CSV sharing the selected video's basename, when present."""
     candidate = Path(video_path).with_suffix(".csv")
     return candidate if candidate.is_file() else None
-
-
-def background_motion(previous, current, center, size) -> np.ndarray | None:
-    """Fit a rigid previous-to-current transform to background tracks."""
-    mask = np.full(previous.shape, 255, dtype=np.uint8)
-    cv2.rectangle(mask, tuple(np.floor(center - size).astype(int)),
-                  tuple(np.ceil(center + size).astype(int)), 0, -1)
-    points = cv2.goodFeaturesToTrack(previous, 300, 0.01, 8, mask=mask)
-    if points is None or len(points) < 12:
-        return None
-    matched, status, _ = cv2.calcOpticalFlowPyrLK(previous, current, points, None)
-    if matched is None:
-        return None
-    valid = status.ravel().astype(bool) & np.isfinite(matched).all(axis=(1, 2))
-    points, matched = points[valid], matched[valid]
-    if len(points) < 12:
-        return None
-    back, status, _ = cv2.calcOpticalFlowPyrLK(current, previous, matched, None)
-    if back is None:
-        return None
-    valid = status.ravel().astype(bool) & (np.linalg.norm(back - points, axis=2).ravel() <= 1.5)
-    source, target = points[valid, 0], matched[valid, 0]
-    if len(source) < 12:
-        return None
-    _, inliers = cv2.estimateAffinePartial2D(source, target, method=cv2.RANSAC, ransacReprojThreshold=3)
-    if inliers is None or inliers.sum() < 12:
-        return None
-    keep = inliers.ravel().astype(bool)
-    a, b = source[keep], target[keep]
-    a_mean, b_mean = a.mean(axis=0), b.mean(axis=0)
-    u, _, vt = np.linalg.svd((b - b_mean).T @ (a - a_mean))
-    u[:, -1] *= np.sign(np.linalg.det(u @ vt))
-    rotation = u @ vt
-    translation = b_mean - rotation @ a_mean
-    residual = np.linalg.norm(source @ rotation.T + translation - target, axis=1)
-    if (residual <= 3).sum() < max(12, len(source) / 2):
-        return None
-    transform = np.eye(3)
-    transform[:2, :2], transform[:2, 2] = rotation, translation
-    return transform
 
 
 def project_search_center(center, transform, side, frame_shape) -> np.ndarray:
@@ -216,14 +187,19 @@ class NanoTracker:
         template = crop(frame, crop_box(center, side), EXEMPLAR_SIZE, self.mean)
         return self._run_backbone(template)
 
-    def appearance_similarity(self, frame: np.ndarray, box: np.ndarray) -> float:
-        """Compare the candidate with the original target template."""
+    def verify_appearance(self, frame: np.ndarray, box: np.ndarray, score: float, center_nis: float) -> bool:
+        """Check the fixed and recent references. Adapt only on strong matches."""
         x, y, width, height = box
         center = np.array([x + (width - 1) / 2, y + (height - 1) / 2])
         candidate = self._template_features(frame, center, box[2:]).ravel()
-        reference = self.template.ravel()
-        norm = np.linalg.norm(reference) * np.linalg.norm(candidate)
-        return float(np.dot(reference, candidate) / norm) if norm > 0 else 0.0
+        candidate = candidate / max(np.linalg.norm(candidate), 1e-10)
+        original_match = float(self.original_appearance @ candidate)
+        recent_match = float(self.recent_appearance @ candidate)
+        accepted = original_match >= KALMAN_MIN_APPEARANCE or recent_match >= KALMAN_MIN_RECENT_APPEARANCE
+        if accepted and score >= 0.95 and center_nis <= 50 and (original_match >= 0.75 or recent_match >= 0.80):
+            recent = 0.8 * self.recent_appearance + 0.2 * candidate
+            self.recent_appearance = recent / np.linalg.norm(recent)
+        return accepted
 
     def initialize(self, frame: np.ndarray, box: tuple[float, float, float, float]) -> None:
         """Store the initial box and extract its template features."""
@@ -232,6 +208,9 @@ class NanoTracker:
         self.size = np.array([width, height])
         self.mean = frame.mean(axis=(0, 1))
         self.template = self._template_features(frame, self.center, self.size)
+        reference = self.template.ravel()
+        self.original_appearance = reference / max(np.linalg.norm(reference), 1e-10)
+        self.recent_appearance = self.original_appearance
 
     def reset(self, box: np.ndarray, frame: np.ndarray) -> None:
         """Move the search state to an externally supplied box without replacing its template."""
@@ -305,6 +284,8 @@ def self_check() -> None:
     estimator.initialize(initial)
     assert np.allclose(estimator.filter.statePost[:4, 0], [30, 25, 20, 4])
     assert np.allclose(estimator.predict(), initial)
+    assert estimator.center_nis(initial) == 0.0
+    assert estimator.center_nis(initial + [10, 0, 0, 0]) > 0.0
     posterior = estimator.correct(np.array([20, 20, 36, 16]))
     assert 36 < posterior[2] < 40 and 10 < posterior[3] < 16
 
@@ -346,14 +327,19 @@ class TrackerApp:
     PREVIEW_WIDTH = 960
     PREVIEW_HEIGHT = 540
 
-    def __init__(self, root, device: str, video_path: str | None = None, *, car4: bool = False) -> None:
+    def __init__(
+        self, root, device: str, video_path: str | None = None, *,
+        autoplay_annotations: bool = False, auto_load_annotations: bool = True,
+    ) -> None:
         import tkinter as tk
         from tkinter import messagebox, ttk
 
         self.root, self.tk, self.ttk, self.device = root, tk, ttk, device
         self.video_path = tk.StringVar(value=video_path or "")
         self.annotation_path = tk.StringVar()
+        self.auto_load_annotations = auto_load_annotations
         self.visible_boxes = {kind: tk.BooleanVar(value=True) for kind in BOX_LEGEND}
+        self.visible_boxes["truth"].set(auto_load_annotations)
         self.correct_tracker = tk.BooleanVar()
         self.compensate_motion = tk.BooleanVar(value=False)
         self.threshold = tk.StringVar(value="0.20")
@@ -430,15 +416,15 @@ class TrackerApp:
         root.after(50, self.poll_warmup)
         if video_path:
             self.load_video()
-        if car4 and self.first_frame is not None:
-            csv_path = ROOT / "data" / "car4.csv"
+        if autoplay_annotations and self.first_frame is not None:
+            csv_path = Path(video_path).with_suffix(".csv")
             self.annotation_path.set(str(csv_path))
             try:
                 seed = load_annotations(str(csv_path))[0]
                 if not np.isfinite(seed).all() or min(seed[2:]) <= 0:
                     raise ValueError("Frame 0 box must be finite with positive dimensions.")
             except (OSError, KeyError, ValueError):
-                messagebox.showerror("Car4 annotations", f"A valid frame 0 box is required in {csv_path}.")
+                messagebox.showerror("Preset annotations", f"A valid frame 0 box is required in {csv_path}.")
             else:
                 self.roi = tuple(seed)
                 self.autoplay = True
@@ -503,7 +489,7 @@ class TrackerApp:
         self.capture.set(cv2.CAP_PROP_POS_FRAMES, 1)
         self.roi = None
         self.frame_index = 0
-        annotation = matching_annotation(self.video_path.get())
+        annotation = matching_annotation(self.video_path.get()) if self.auto_load_annotations else None
         self.annotation_path.set(str(annotation) if annotation else "")
         self.show_frame(self.first_frame)
         if self.tracker:
@@ -649,8 +635,8 @@ class TrackerApp:
         elif confidence < KALMAN_MIN_SCORE:
             self.recovering = True
         elif self.recovering or self.frame_index % APPEARANCE_CHECK_INTERVAL == 0:
-            appearance = self.tracker.appearance_similarity(frame, measurement)
-            self.recovering = not (appearance >= KALMAN_MIN_APPEARANCE)
+            center_nis = self.estimator.center_nis(measurement)
+            self.recovering = not self.tracker.verify_appearance(frame, measurement, confidence, center_nis)
             if not self.recovering:
                 estimate = self.estimator.correct(measurement)
         display = frame.copy()
@@ -737,13 +723,16 @@ def main() -> None:
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--input", help="local video path; omitting it opens the file chooser")
-    source.add_argument("--car4", action="store_true", help="play the bundled Car4 video using its frame 0 annotation")
+    source.add_argument("--car4", dest="preset", action="store_const", const="car4",
+                        help="play Car4 using its frame 0 annotation")
+    source.add_argument("--car1", dest="preset", action="store_const", const="car1",
+                        help="open the full Car1 sequence for manual target selection")
     parser.add_argument("--roi", type=parse_roi, help="initial box: x,y,width,height")
     parser.add_argument("--no-display", action="store_true", help="run without OpenCV windows")
     parser.add_argument("--self-check", action="store_true")
     args = parser.parse_args()
-    if args.car4 and args.no_display:
-        parser.error("--car4 requires the GUI")
+    if args.preset and args.no_display:
+        parser.error(f"--{args.preset} requires the GUI")
     if args.self_check:
         self_check()
         return
@@ -755,9 +744,14 @@ def main() -> None:
     if not args.no_display:
         import tkinter as tk
 
+        video_path = str(ROOT / "data" / f"{args.preset}.mp4") if args.preset else args.input
+        if args.preset and not Path(video_path).is_file():
+            parser.error(f"Preset video is missing: {video_path}")
         root = tk.Tk()
-        video_path = str(ROOT / "data" / "car4.mp4") if args.car4 else args.input
-        TrackerApp(root, args.device, video_path, car4=args.car4)
+        TrackerApp(
+            root, args.device, video_path,
+            autoplay_annotations=args.preset == "car4", auto_load_annotations=args.preset != "car1",
+        )
         root.mainloop()
         return
 

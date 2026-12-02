@@ -49,10 +49,20 @@ class TrackerCore:
         self.center = np.array([x + (width - 1) / 2, y + (height - 1) / 2])
         self.size = np.array([width, height])
         self.mean = frame.mean(axis=(0, 1))
-        context = self.size + CONTEXT_AMOUNT * self.size.sum()
+        self.template = self._template_features(frame, self.center, self.size)
+
+    def _template_features(self, frame, center, size):
+        context = size + CONTEXT_AMOUNT * size.sum()
         template_size = round(np.sqrt(context[0] * context[1]))
-        template = crop(frame, self.center, EXEMPLAR_SIZE, template_size, self.mean)
-        self.template = self._run_backbone(template)
+        return self._run_backbone(crop(frame, center, EXEMPLAR_SIZE, template_size, self.mean))
+
+    def appearance_similarity(self, frame, box):
+        x, y, width, height = box
+        center = np.array([x + (width - 1) / 2, y + (height - 1) / 2])
+        candidate = self._template_features(frame, center, np.array([width, height])).ravel()
+        template = self.template.ravel()
+        norm = np.linalg.norm(candidate) * np.linalg.norm(template)
+        return float(candidate @ template / norm) if norm > 0 else 0.0
 
     def reset(self, box: np.ndarray, frame: np.ndarray) -> None:
         """Move the search state to an externally supplied box without replacing its template."""

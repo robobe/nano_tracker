@@ -55,12 +55,25 @@ class NanoTracker:
             raise ValueError("Bounding box must have finite coordinates and positive width and height")
         self._core.initialize(image, box)
 
-    def update(self, image: np.ndarray) -> tuple[BoundingBox, float]:
+    def update(self, image: np.ndarray, *, search_box: BoundingBox | None = None) -> tuple[BoundingBox, float]:
         self._validate_image(image)
         if not hasattr(self._core, "template"):
             raise TrackerNotInitializedError("Call init(image, bbox) before update(image)")
+        if search_box is not None:
+            if not all(np.isfinite(search_box)) or min(search_box[2:]) <= 0:
+                raise ValueError("Search box must have finite coordinates and positive dimensions")
+            self._core.reset(search_box, image)
         box, confidence = self._core.track(image)
         return BoundingBox(*(float(value) for value in box)), confidence
+
+    def appearance_similarity(self, image: np.ndarray, box: BoundingBox) -> float:
+        """Compare a candidate with the tracker's current template."""
+        self._validate_image(image)
+        if not hasattr(self._core, "template"):
+            raise TrackerNotInitializedError("Call init(image, bbox) before comparing appearance")
+        if not all(np.isfinite(box)) or min(box[2:]) <= 0:
+            raise ValueError("Candidate box must have finite coordinates and positive dimensions")
+        return self._core.appearance_similarity(image, box)
 
     @staticmethod
     def _validate_image(image: np.ndarray) -> None:

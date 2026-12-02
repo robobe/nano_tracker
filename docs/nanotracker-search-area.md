@@ -72,11 +72,11 @@ The scale and aspect-ratio penalties are each 1 when the respective quantity mat
 
 ### Kalman appearance gate
 
-Kalman accepts a measurement only when the tracker score is at least `0.90` and the appearance similarity is at least `0.65`, subject to the existing disagreement check. The tracker extracts backbone features from a template-sized crop around the reported box and computes cosine similarity between the flattened features and the original target template. When a measurement fails a gate, the yellow box continues on Kalman's prediction.
+Kalman accepts a measurement only when the tracker score is at least `0.90` and the appearance similarity passes either reference cutoff, subject to the existing disagreement check. The tracker extracts backbone features from a template-sized crop around the reported box and computes cosine similarity between the flattened features and two appearance references. The original reference passes at `0.65` and the recent reference passes at `0.75`. Updating the recent reference requires a tracker score of at least `0.95`, center normalized innovation squared (NIS) at most `50`, and similarity of at least `0.75` to the original or `0.80` to the recent reference. Each update blends in 20% of the candidate features. NanoTracker's template used for search stays fixed. When a measurement fails a gate, the yellow box continues on Kalman's prediction.
 
 During normal tracking, appearance is checked every third frame. Kalman predicts on the intervening frames and incorporates only verified boxes. A tracker score below `0.90` or a failed appearance check starts recovery. Starting on the next frame, NanoTracker takes both the search center and the width and height used in the search-size formula from the current Kalman prediction, subject to the tracker’s frame bounds. It keeps the original appearance template. The orange box on the loss frame shows the crop that was used before the rejection. Each score-qualified recovery candidate gets an appearance check. The HUD shows **reacquiring** until a candidate passes both gates. The Kalman-guided search takes precedence over drone-motion compensation during recovery.
 
-The appearance cutoff was tuned on Car4 using the CSV for evaluation. On that clip, it accepted all 129 score-qualified boxes with IoU at least 0.50 and rejected all 115 score-qualified boxes with zero IoU. This is an in-clip tuning result and does not establish the cutoff for other videos.
+These cutoffs were evaluated on Car1 and Car4. They have not been validated on other clips.
 
 See the [GUI implementation](../examples/nanotracker_gui.py) for the crop, scoring, and overlay code.
 
