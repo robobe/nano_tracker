@@ -105,6 +105,35 @@
         "env": {"YOLO_AUTOINSTALL": "false"}
       },
       "problemMatcher": []
+    },
+    {
+      "label": "Debug Car4 YOLO-Nano Handoff (CUDA)",
+      "icon": {"id": "debug-alt"},
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run",
+        "--no-sync",
+        "python",
+        "examples/edge_debug.py",
+        "--input",
+        "data/car4.mp4",
+        "--engine",
+        "onnx_cuda",
+        "--weights",
+        "models/visdrone/yolo11s-visdrone.onnx",
+        "--class-id",
+        "3",
+        "--camera-compensation",
+        "--fullscreen",
+        "--annotations",
+        "data/car4.csv"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {"YOLO_AUTOINSTALL": "false"}
+      },
+      "problemMatcher": []
     }
   ],
   "inputs": [

@@ -113,7 +113,7 @@ Camera compensation estimates background translation and rotation on a separate 
 
 The Car1 debugger opens full screen and starts paused on frame 0. The blue box marks the annotation used to seed tracking. When launched without `--annotations`, the debugger prompts for a box on the first frame. **Space** starts or pauses playback, **N** steps one frame and waits for its inference outcome, and **R** selects a new seed while paused. The red box shows the Kalman estimate and the orange box shows NanoTracker's raw result. When YOLO runs, its magenta search crop and arrow show the search region and motion direction. Its selected match is yellow, NanoTracker confirmations are cyan, and resumed tracking is green. The on-frame outcome identifies the engine and handoff decision. Playback pauses automatically on tracking loss. Each inference decision logs NanoTracker's raw `tracker_box` to the timestamped JSON Lines trace under `build/`.
 
-In VS Code, choose **Tasks: Run Task → Debug Car1 YOLO-Nano Handoff (CUDA)** to launch with CUDA NanoTracker, the downloaded VisDrone model, and camera compensation enabled.
+In VS Code, open **Tasks: Run Task** and choose **Debug Car1 YOLO-Nano Handoff (CUDA)** or **Debug Car4 YOLO-Nano Handoff (CUDA)**. Both use CUDA NanoTracker, VisDrone YOLO, and camera compensation. Each opens full screen and starts paused with the frame 0 box from its annotation CSV.
 
 ### Annotation GUI
 
