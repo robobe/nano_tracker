@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass, replace
 from math import ceil, floor, sqrt
 from threading import Condition, Thread
 from time import monotonic
+from typing import Protocol
 
 import numpy as np
 
@@ -13,6 +14,14 @@ from .camera_motion import CameraMotion, CameraPose, map_box
 from .edge_process import InferenceProcess
 from .tracker import NanoTracker
 from .types import BoundingBox
+
+
+class TrackerBackend(Protocol):
+    def init(self, image: np.ndarray, bbox: BoundingBox) -> None: ...
+
+    def update(self, image: np.ndarray, *, search_box: BoundingBox | None = None) -> tuple[BoundingBox, float]: ...
+
+    def appearance_similarity(self, image: np.ndarray, box: BoundingBox) -> float: ...
 
 
 @dataclass(frozen=True)
@@ -171,11 +180,11 @@ class EdgeTracker:
     Enable camera_compensation to estimate background motion on a separate worker.
     """
 
-    def __init__(self, tracker: NanoTracker | None = None,
+    def __init__(self, tracker: TrackerBackend | None = None,
                  detector: Callable[[np.ndarray], Iterable[Detection]] | None = None,
                  *, freshness_seconds: float = cfg.MEASUREMENT_FRESHNESS_SECONDS,
                  history_seconds: float = cfg.MEASUREMENT_HISTORY_SECONDS, inference_factory=None,
-                 log=None, camera_compensation: bool = False):
+                 log=None, camera_compensation: bool = False, tracker_name: str = "nanotracker"):
         if not 0 < freshness_seconds <= history_seconds < float("inf"):
             raise ValueError("Expected 0 < freshness_seconds <= history_seconds")
         if inference_factory is not None:
@@ -188,6 +197,7 @@ class EdgeTracker:
                 raise ValueError("Supply a tracker and detector or an inference factory")
             self._process = None
         self._tracker, self._detector = tracker, detector
+        self._tracker_name = tracker_name
         self._freshness, self._history_seconds = freshness_seconds, history_seconds
         self._log = log
         self._condition = Condition()
@@ -368,7 +378,7 @@ class EdgeTracker:
                     self._pending = None
                 lost = not selection and self._status(snapshot, frame.time) == "lost"
                 engine = ("seed" if selection else "yolo"
-                          if lost and use_detector and snapshot.confirmations == 0 else "nanotracker")
+                          if lost and use_detector and snapshot.confirmations == 0 else self._tracker_name)
                 started = monotonic()
                 self._job_id += 1
                 context = dict(frame_id=frame.id, target_id=generation, job_id=self._job_id)
@@ -458,20 +468,20 @@ class EdgeTracker:
                         recovery_hint = None
                         if (engine == "yolo" and
                                 details.get("appearance_score", 0) >= cfg.RECOVERY_MIN_APPEARANCE):
-                            # Use a verified detector match as NanoTracker's new local template.
+                            # Reset the primary tracker's template to the verified recovery match.
                             self._tracker.init(frame.pixels, measurement)
-                            details["nanotracker_reinitialized"] = True
+                            details[f"{self._tracker_name}_reinitialized"] = True
                         # Apply delayed measurements at their capture time, then rebuild the latest state.
                         if details.get("search_velocity_source") == "tracker_hint":
                             # The old motion sent the crop away from this verified match.
                             history = _History(frame, measurement, self._history_seconds)
                         else:
                             history.add(frame, measurement)
-                        if engine == "nanotracker" and not lost:
+                        if engine == self._tracker_name and not lost:
                             reference_size = measurement[2:]
                         confirmations = snapshot.confirmations
                         if lost:
-                            confirmations = (confirmations + 1 if engine == "nanotracker"
+                            confirmations = (confirmations + 1 if engine == self._tracker_name
                                              and age <= self._freshness else 0)
                         confirmed = confirmations >= cfg.RECOVERY_NANO_CONFIRMATIONS
                         handoff_count = confirmations if lost else 0
@@ -483,7 +493,7 @@ class EdgeTracker:
                                              recovering=bool(lost and not confirmed),
                                              confirmations=confirmations if lost and not confirmed else 0)
                         if lost and not confirmed:
-                            reason = ("awaiting_nanotracker_confirmation" if engine == "yolo"
+                            reason = (f"awaiting_{self._tracker_name}_confirmation" if engine == "yolo"
                                       else "confirmation_too_old" if age > self._freshness
                                       else "awaiting_more_confirmations")
                     elif not stale_disagreement:

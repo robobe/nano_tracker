@@ -13,7 +13,7 @@ NanoTrack V3 single-object tracking library and local-video demos for Python. Su
 - A small API: `NanoTracker.init()` and `update()`, with `BoundingBox` results.
 - RK3566 inference using bundled static FP16 RKNN models; ONNX CPU and CUDA engines using the included ONNX models.
 - Interactive video demos and an optional annotation/IoU workflow.
-- A standalone FEARTracker video example for comparing tracker behavior.
+- FEARTracker comparison and edge-pipeline demos with Kalman estimation and YOLO recovery handoff.
 - Numbered JPEG sequence conversion to H.264 MP4, with annotation scaling and metadata sidecars.
 
 ## Architecture
@@ -108,7 +108,7 @@ uv run --no-sync python examples/feartracker_video.py --fear-root third_party/FE
   --onnx-model models/feartracker/FEAR-XS-NoEmbs.onnx --video data/car1.mp4 --device cpu
 ```
 
-This uses the exported ONNX model. In VS Code, use **Tasks: Run Task → Run FEARTracker ONNX Car1 (CPU)** with the current project environment. See [FEARTracker example setup](docs/feartracker-example.md) for source checkout, checkpoint, `.venv` package setup, and export instructions. This comparison example does not use the NanoTracker recovery pipeline.
+This uses the exported ONNX model. In VS Code, use **Tasks: Run Task → Run FEARTracker ONNX Car1 (CPU)** with the current project environment. For pause, step, reseed, and ground-truth overlay, run **Debug FEARTracker Car1 (CPU)**. To run FEAR with the Kalman estimator and YOLO recovery handoff, use **Debug FEAR + Kalman + YOLO Car1 (CPU)**. See [FEARTracker example setup](docs/feartracker-example.md) for source checkout, checkpoint, `.venv` package setup, and export instructions.
 
 To export the FEAR-XS neural network to a fixed-shape ONNX graph after installing ONNX Runtime, run:
 
@@ -225,7 +225,7 @@ These checks do not validate real model inference or RK3566 hardware. With a sep
 
 - [Python usage](docs/usage.md) — annotation GUI workflow; see the command/dependency corrections above.
 - [How NanoTrack works](docs/how-nanotrack-works.md) — models and matching explained.
-- [FEARTracker example](docs/feartracker-example.md) — external setup and simple comparison run.
+- [FEARTracker example](docs/feartracker-example.md) — external setup, simple run, and frame-by-frame debug controls.
 - [NCNN Python tutorial](docs/ncnn-python-tutorial.md) — standalone image classification example.
 - [Radxa Zero 3W RKNN setup](docs/radxa-zero3w-rknn.md) — NPU setup and model conversion. Its legacy `nanotracker_gui.py --engine rknn` runner commands do not match the current entry point; use `nanotracker-demo /path/to/video.mp4 --engine rk3566` with a display. The packaged demo has no headless option.
 
@@ -236,6 +236,8 @@ Plans record design work and do not guarantee that every item is implemented.
 - [Library plan](docs/library-plan.md)
 - [FEARTracker example plan](docs/feartracker-example-plan.md)
 - [FEARTracker ONNX export plan](docs/feartracker-onnx-export-plan.md)
+- [FEARTracker debug demo plan](docs/feartracker-debug-plan.md)
+- [FEARTracker estimator and YOLO handoff plan](docs/feartracker-yolo-handoff-plan.md)
 - [RK3566 library plan](docs/rk3566-library-plan.md)
 - [Version API plan](docs/version-api-plan.md)
 - [Library exceptions plan](docs/library-exceptions-plan.md)

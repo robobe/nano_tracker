@@ -1,6 +1,6 @@
 # FEARTracker video example
 
-`examples/feartracker_video.py` runs the official FEARTracker implementation on one video. It starts with an ROI selection on frame 0, then shows FEAR's predicted box in green. Input frames are converted from OpenCV BGR to RGB because FEARTracker expects RGB arrays. Press **Q** or **Escape** to close the preview.
+`examples/feartracker_video.py` runs the official FEARTracker implementation on one video. It starts with an ROI selection on frame 0, then shows FEAR's predicted box in green. Input frames are converted from OpenCV BGR to RGB because FEARTracker expects RGB arrays. Press **Q** or **Escape** to close the preview. `examples/feartracker_debug.py` adds pause, frame stepping, reseeding, FPS, and an optional ground-truth overlay.
 
 The script defaults to CPU and streams frames instead of loading the whole video into memory. Select CUDA with `--device cuda` when the installed backend supports it.
 
@@ -52,7 +52,19 @@ Select the car in the first frame. This command uses the exported ONNX graph; om
 
 In VS Code, run **Tasks: Run Task → Run FEARTracker ONNX Car1 (CPU)**. It uses `uv run --no-sync` with this workspace's `.venv`, the local source checkout, and the exported ONNX graph.
 
-This is a minimal single-object demonstration. It has no NanoTracker, Kalman prediction, YOLO recovery, or ground-truth overlay.
+For frame-by-frame inspection, run **Tasks: Run Task → Debug FEARTracker Car1 (CPU)**. The task uses the first Car1 annotation as the initial box and displays annotations in blue with FEAR's result in green. Press **Space** to play/pause, **N** to advance one frame while paused, **R** to reselect the target on the current frame, and **Q** or **Escape** to quit.
+
+## FEARTracker with estimator and YOLO recovery
+
+Run **Tasks: Run Task → Debug FEAR + Kalman + YOLO Car1 (CPU)** to use FEARTracker as the primary tracker with the edge pipeline's Kalman estimator, loss gates, directional YOLO search crop, detection validation, recovery confirmations, camera-motion compensation, and JSONL diagnostics. The magenta rectangle and arrow show the YOLO crop and estimated motion. Red is the Kalman estimate, orange is FEAR's measurement, yellow is a YOLO candidate, cyan marks a recovery confirmation, and green marks completed handoff. Use the same **Space**, **N**, **R**, and **Q** controls as the simple debugger.
+
+FEAR's classification confidence supplies the tracker score. YOLO candidates use a small HSV color-histogram similarity against the selected target for appearance validation, because FEAR does not provide NanoTracker's appearance-comparison API. This keeps YOLO matching inexpensive; it is a color cue and can be ambiguous when objects have similar colors.
+
+The histogram uses the `RECOVERY_APPEARANCE_HISTOGRAM_BINS` setting in `nanotracker.edge_config`; all existing recovery thresholds remain shared with the NanoTracker pipeline.
+
+The debug window shows `LOST / RECOVERY` when the target loses tracking. Loss is triggered by two consecutive rejected updates, an accepted-measurement age above 0.40 seconds, or a recent valid tracker box with score at least 0.90 and IoU below 0.50 against the Kalman prediction. When loss pauses playback, press **N** to process one recovery frame or **Space** to continue. Orange is the latest FEAR measurement and includes its source frame number; red is the current Kalman estimate.
+
+The simple FEAR video example above is a minimal single-object demonstration. It does not use NanoTracker, Kalman prediction, YOLO recovery, or a ground-truth overlay.
 
 ## Export FEAR-XS to ONNX
 

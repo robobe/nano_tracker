@@ -56,8 +56,9 @@ def load_initial_box(path):
 
 
 class Replay:
-    def __init__(self, capture, edge, class_id):
+    def __init__(self, capture, edge, class_id, tracker_name="nanotracker", tracker_label="Nano"):
         self.capture, self.edge, self.class_id = capture, edge, class_id
+        self.tracker_name, self.tracker_label = tracker_name, tracker_label
         fps = capture.get(cv2.CAP_PROP_FPS)
         self.interval = 1 / (fps if isfinite(fps) and fps > 0 else cfg.TARGET_CAPTURE_FPS)
         self.frame_id = -1
@@ -71,6 +72,7 @@ class Replay:
         self.next_due = monotonic()
         self.playback_times = deque(maxlen=FPS_SAMPLE_COUNT)
         self.message = ""
+        self.last_reported_job = None
         self.drawn = None
 
     def pause(self, reason="manual"):
@@ -98,11 +100,14 @@ class Replay:
             if self.step_frame == outcome.frame_id:
                 # A debug step ends after its visual measurement decision, not after publication.
                 self.step_frame = None
+        if (outcome is not None and outcome.job_id != self.last_reported_job
+                and (self.result is None or outcome.target_id == self.result.target_id)):
+            self.last_reported_job = outcome.job_id
             if outcome.engine == "seed" and outcome.reason == "inference_error":
                 self.message = f"Worker could not initialize. Press R to retry. {self.edge.last_error}"
             elif outcome.reason not in ("inference_stalled", "worker_disconnected"):
                 score = "" if outcome.score is None else f" | score {outcome.score:.3f}"
-                self.message = f"{outcome.engine} | {outcome.reason}{score}"
+                self.message = f"Last decision: {outcome.engine} frame {outcome.frame_id} | {outcome.reason}{score}"
         if not self.paused and not self.finished and now >= self.next_due:
             self.advance()
             if not self.paused:
@@ -157,6 +162,7 @@ class Replay:
             self.pause_on_loss = False
             if not self.paused:
                 self.pause("target_lost")
+            self.message = "TARGET LOST: press N to step or Space to continue into recovery"
 
     def display(self):
         if self.frame is None:
@@ -168,14 +174,16 @@ class Replay:
         handoff = (outcome if outcome is not None and outcome.frame_id == self.frame_id
                    and (outcome.engine == "yolo" or outcome.handoff_count or outcome.handoff_complete)
                    else None)
-        nano_outcome = (outcome if outcome is not None and outcome.engine == "nanotracker"
-                        and outcome.frame_id == self.frame_id and outcome.tracker_box is not None else None)
+        tracker_outcome = (outcome if outcome is not None and self.result is not None
+                           and outcome.target_id == self.result.target_id and outcome.engine == self.tracker_name
+                           and outcome.tracker_box is not None else None)
         view = (self.frame_id, self.paused, self.message, waiting, search_crop,
                 outcome.yolo_search_velocity if search_crop is not None else None,
                 handoff.handoff_box if handoff else None,
                 handoff.handoff_count if handoff else 0,
                 handoff.handoff_complete if handoff else False,
-                nano_outcome.tracker_box if nano_outcome else None)
+                (tracker_outcome.frame_id, tracker_outcome.tracker_box,
+                 tracker_outcome.score, tracker_outcome.reason) if tracker_outcome else None)
         if view == self.drawn:
             return
         self.drawn = view
@@ -194,7 +202,7 @@ class Replay:
                 cv2.arrowedLine(frame, (cx, cy), end, (255, 0, 255), 2, tipLength=.35)
         if handoff is not None and handoff.engine == "yolo" and handoff.handoff_box is not None:
             x, y, width, height = handoff.handoff_box
-            color, label = (0, 255, 255), "YOLO MATCH → NANO"
+            color, label = (0, 255, 255), f"YOLO MATCH → {self.tracker_label.upper()}"
             cv2.rectangle(frame, (round(x), round(y)),
                           (round(x + width), round(y + height)), color, 2)
             cv2.putText(frame, label, (round(x), max(20, round(y) - 8)),
@@ -207,21 +215,24 @@ class Replay:
             cv2.rectangle(frame, (round(x), round(y)), (round(x + width), round(y + height)), (255, 0, 0), 2)
             cv2.putText(frame, "Frame 0 annotation", (round(x), max(20, round(y) - 8)),
                         cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 0, 0), 2)
-        if nano_outcome is not None:
-            x, y, width, height = nano_outcome.tracker_box
-            color = ((0, 255, 0) if nano_outcome.handoff_complete else
-                     (255, 255, 0) if nano_outcome.handoff_count else (0, 165, 255))
-            label = ("HANDOFF COMPLETE" if nano_outcome.handoff_complete else
-                     f"NANO CONFIRM {nano_outcome.handoff_count}/{cfg.RECOVERY_NANO_CONFIRMATIONS}"
-                     if nano_outcome.handoff_count else "NANO RESULT")
-            if None not in nano_outcome.tracker_box:
+        if tracker_outcome is not None:
+            if None not in tracker_outcome.tracker_box:
+                x, y, width, height = tracker_outcome.tracker_box
+                color = ((0, 255, 0) if tracker_outcome.handoff_complete else
+                         (255, 255, 0) if tracker_outcome.handoff_count else (0, 165, 255))
+                label = ("HANDOFF COMPLETE" if tracker_outcome.handoff_complete else
+                         f"{self.tracker_label.upper()} CONFIRM {tracker_outcome.handoff_count}/{cfg.RECOVERY_NANO_CONFIRMATIONS}"
+                         if tracker_outcome.handoff_count else
+                         f"{self.tracker_label.upper()} MEASUREMENT F{tracker_outcome.frame_id}")
                 cv2.rectangle(frame, (round(x), round(y)),
                               (round(x + width), round(y + height)), color, 2)
                 cv2.putText(frame, label, (round(x), max(20, round(y) - 8)),
                             cv2.FONT_HERSHEY_SIMPLEX, .6, color, 2)
         state = "paused" if self.paused else "playing"
         status = self.result.status if self.result else "acquiring"
-        text = (f"Frame {self.frame_id} | {status} | {state} | FPS {self.playback_fps:03d}"
+        status_label = {"tracking": "TRACKING", "coasting": "COASTING", "lost": "LOST / RECOVERY",
+                        "stalled": "STALLED", "acquiring": "ACQUIRING"}.get(status, status.upper())
+        text = (f"Frame {self.frame_id} | {status_label} | {state} | FPS {self.playback_fps:03d}"
                 " | Space Pause/Continue   N Step   R Reseed   Q Quit")
         if search_crop is not None:
             text += " | YOLO search area: magenta"
@@ -229,8 +240,13 @@ class Replay:
             text += " | waiting for inference"
         for row, line in enumerate((text, self.message), start=1):
             cv2.putText(frame, line, (12, 24 * row), cv2.FONT_HERSHEY_SIMPLEX, .55, (255, 255, 255), 2)
-        cv2.putText(frame, "Red: Kalman  Orange: Nano  Magenta: YOLO crop + motion arrow  Yellow: match  Cyan: confirm  Green: resumed",
+        cv2.putText(frame, f"Red: Kalman  Orange: {self.tracker_label}  Magenta: YOLO crop + motion arrow  Yellow: match  Cyan: confirm  Green: resumed",
                     (12, 72), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 2)
+        loss_help = (f"LOST when: {cfg.MAX_CONSECUTIVE_REJECTIONS} rejected updates, accepted-measurement age > "
+                     f"{cfg.MEASUREMENT_FRESHNESS_SECONDS:.2f}s, or score >= {cfg.TRACKER_MIN_SCORE:.2f} "
+                     f"with a recent valid box and tracker/Kalman IoU < {cfg.TRACKER_MIN_PREDICTION_IOU:.2f}")
+        cv2.putText(frame, loss_help,
+                    (12, 96), cv2.FONT_HERSHEY_SIMPLEX, .45, (255, 255, 255), 2)
         cv2.imshow(WINDOW, frame)
 
 

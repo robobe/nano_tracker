@@ -185,6 +185,46 @@
       ],
       "options": {"cwd": "${workspaceFolder}"},
       "problemMatcher": []
+    },
+    {
+      "label": "Debug FEARTracker Car1 (CPU)",
+      "icon": {"id": "debug-alt"},
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run", "--no-sync", "python", "examples/feartracker_debug.py",
+        "--fear-root", "third_party/FEARTracker",
+        "--onnx-model", "models/feartracker/FEAR-XS-NoEmbs.onnx",
+        "--video", "data/car1.mp4",
+        "--annotations", "data/car1.csv",
+        "--device", "cpu",
+        "--fullscreen"
+      ],
+      "options": {"cwd": "${workspaceFolder}"},
+      "problemMatcher": []
+    },
+    {
+      "label": "Debug FEAR + Kalman + YOLO Car1 (CPU)",
+      "icon": {"id": "debug-alt"},
+      "type": "process",
+      "command": "uv",
+      "args": [
+        "run", "--no-sync", "python", "examples/feartracker_edge_debug.py",
+        "--fear-root", "third_party/FEARTracker",
+        "--onnx-model", "models/feartracker/FEAR-XS-NoEmbs.onnx",
+        "--input", "data/car1.mp4",
+        "--weights", "models/visdrone/yolo11s-visdrone.onnx",
+        "--class-id", "3",
+        "--annotations", "data/car1.csv",
+        "--device", "cpu",
+        "--camera-compensation",
+        "--fullscreen"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}",
+        "env": {"YOLO_AUTOINSTALL": "false"}
+      },
+      "problemMatcher": []
     }
   ],
   "inputs": [
