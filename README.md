@@ -105,12 +105,13 @@ With Ultralytics and local VisDrone weights available, run the recorded-video de
 
 ```bash
 uv run --no-sync python examples/edge_debug.py --input data/car1.mp4 --engine onnx_cuda \
-  --weights models/visdrone/yolo11s-visdrone.onnx --class-id 3 --camera-compensation
+  --weights models/visdrone/yolo11s-visdrone.onnx --class-id 3 --camera-compensation \
+  --fullscreen --annotations data/car1.csv
 ```
 
 Camera compensation estimates background translation and rotation on a separate worker. The red box uses the latest completed camera pose, and the magenta arrow shows estimated target motion relative to the background. Library callers can opt in with `EdgeTracker(camera_compensation=True)`.
 
-Select the target on the first frame. **Space** pauses or continues, **N** steps one frame and waits for its inference outcome, and **R** selects a new seed while paused. The red box shows the Kalman estimate and the orange box shows NanoTracker's raw result. When YOLO runs, its magenta search crop and arrow show the search region and motion direction; its selected match is yellow, NanoTracker confirmations are cyan, and resumed tracking is green. The on-frame outcome identifies the engine and handoff decision. Playback pauses automatically on tracking loss. Each inference decision logs NanoTracker's raw `tracker_box` to the timestamped JSON Lines trace under `build/`.
+The Car1 debugger opens full screen and starts paused on frame 0. The blue box marks the annotation used to seed tracking. When launched without `--annotations`, the debugger prompts for a box on the first frame. **Space** starts or pauses playback, **N** steps one frame and waits for its inference outcome, and **R** selects a new seed while paused. The red box shows the Kalman estimate and the orange box shows NanoTracker's raw result. When YOLO runs, its magenta search crop and arrow show the search region and motion direction. Its selected match is yellow, NanoTracker confirmations are cyan, and resumed tracking is green. The on-frame outcome identifies the engine and handoff decision. Playback pauses automatically on tracking loss. Each inference decision logs NanoTracker's raw `tracker_box` to the timestamped JSON Lines trace under `build/`.
 
 In VS Code, choose **Tasks: Run Task → Debug Car1 YOLO-Nano Handoff (CUDA)** to launch with CUDA NanoTracker, the downloaded VisDrone model, and camera compensation enabled.
 

@@ -1,6 +1,8 @@
 """Replay recorded video through the edge pipeline with Pause, Step, and Continue."""
 
 import argparse
+import csv
+from collections import deque
 from datetime import datetime
 from functools import partial
 from math import hypot, isfinite
@@ -19,6 +21,7 @@ from nanotracker.yolo import VisDroneYOLO
 WINDOW = "Edge tracking debug"
 UI_POLL_MS = 10
 SEED_SCORE = 1.0
+FPS_SAMPLE_COUNT = 8
 
 
 def load_models(engine, model_path, weights):
@@ -38,6 +41,20 @@ def default_log_path():
     return directory / f"edge-debug-{timestamp}.jsonl"
 
 
+def load_initial_box(path):
+    with path.open(newline="", encoding="utf-8-sig") as stream:
+        first = next(csv.DictReader(stream), None)
+    if first is None or first.get("frame") != "0":
+        raise ValueError("Annotations must start with frame 0")
+    try:
+        box = BoundingBox(*(float(first[key]) for key in ("x", "y", "width", "height")))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Frame 0 must contain numeric x, y, width, and height") from exc
+    if not all(map(isfinite, box)) or min(box[:2]) < 0 or min(box[2:]) <= 0:
+        raise ValueError("Frame 0 must contain a valid bounding box")
+    return box
+
+
 class Replay:
     def __init__(self, capture, edge, class_id):
         self.capture, self.edge, self.class_id = capture, edge, class_id
@@ -46,16 +63,19 @@ class Replay:
         self.frame_id = -1
         self.capture_time = -self.interval
         self.result = self.frame = None
+        self.annotation_box = None
         self.paused = self.finished = False
         self.pause_on_loss = True
         self.step_frame = None
         self.last_restart_job = None
         self.next_due = monotonic()
+        self.playback_times = deque(maxlen=FPS_SAMPLE_COUNT)
         self.message = ""
         self.drawn = None
 
     def pause(self, reason="manual"):
         self.paused = True
+        self.playback_times.clear()
         # Preserve the frame being processed and the next unread video frame.
         self.edge.discard_pending()
         self.edge.log_event("debug_paused", frame_id=self.frame_id, reason=reason)
@@ -85,9 +105,18 @@ class Replay:
                 self.message = f"{outcome.engine} | {outcome.reason}{score}"
         if not self.paused and not self.finished and now >= self.next_due:
             self.advance()
+            if not self.paused:
+                self.playback_times.append(now)
             self.next_due = max(self.next_due + self.interval, now)
 
-    def advance(self, *, step=False, seed_next=False):
+    @property
+    def playback_fps(self):
+        if len(self.playback_times) < 2:
+            return 0
+        elapsed = self.playback_times[-1] - self.playback_times[0]
+        return round((len(self.playback_times) - 1) / elapsed) if elapsed > 0 else 0
+
+    def advance(self, *, step=False, seed_next=False, seed_box=None):
         if self.finished or (step and (not self.paused or self.step_frame is not None or not self.edge.idle)):
             return
         if step and self.message.startswith("Worker") and not seed_next:
@@ -103,14 +132,18 @@ class Replay:
         self.capture_time = (timestamp if isfinite(timestamp) and timestamp > self.capture_time
                              else self.capture_time + self.interval)
         seed = None
+        self.annotation_box = None
         if seed_next:
-            box = BoundingBox(*cv2.selectROI(WINDOW, frame, showCrosshair=True, fromCenter=False))
+            box = seed_box
+            if box is None:
+                box = BoundingBox(*cv2.selectROI(WINDOW, frame, showCrosshair=True, fromCenter=False))
             if min(box[2:]) <= 0:
                 self.frame, self.result = frame, None
                 self.edge.log_event("debug_seed_cancelled", frame_id=self.frame_id)
                 self.message = "Worker needs a target seed. Press R to try again."
                 return
             seed = Detection(box, self.class_id, SEED_SCORE)
+            self.annotation_box = seed_box
             self.pause_on_loss = True
             self.message = ""
         if step:
@@ -169,6 +202,11 @@ class Replay:
         if self.result is not None and self.result.box is not None:
             x, y, width, height = self.result.box
             cv2.rectangle(frame, (round(x), round(y)), (round(x + width), round(y + height)), (0, 0, 255), 2)
+        if self.annotation_box is not None:
+            x, y, width, height = self.annotation_box
+            cv2.rectangle(frame, (round(x), round(y)), (round(x + width), round(y + height)), (255, 0, 0), 2)
+            cv2.putText(frame, "Frame 0 annotation", (round(x), max(20, round(y) - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 0, 0), 2)
         if nano_outcome is not None:
             x, y, width, height = nano_outcome.tracker_box
             color = ((0, 255, 0) if nano_outcome.handoff_complete else
@@ -183,7 +221,8 @@ class Replay:
                             cv2.FONT_HERSHEY_SIMPLEX, .6, color, 2)
         state = "paused" if self.paused else "playing"
         status = self.result.status if self.result else "acquiring"
-        text = f"Frame {self.frame_id} | {status} | {state} | Space Pause/Continue   N Step   R Reseed   Q Quit"
+        text = (f"Frame {self.frame_id} | {status} | {state} | FPS {self.playback_fps:03d}"
+                " | Space Pause/Continue   N Step   R Reseed   Q Quit")
         if search_crop is not None:
             text += " | YOLO search area: magenta"
         if waiting:
@@ -205,10 +244,16 @@ def main():
                         default=Engine.ONNX.value)
     parser.add_argument("--models", type=Path, help="override the NanoTracker model directory")
     parser.add_argument("--camera-compensation", action="store_true", help="estimate background translation and rotation")
+    parser.add_argument("--fullscreen", action="store_true", help="open the debug window in full screen")
+    parser.add_argument("--annotations", type=Path, help="CSV whose first row contains the frame 0 box")
     args = parser.parse_args()
     log_path = args.log or default_log_path()
     if args.weights is None or not args.weights.is_file():
         parser.error("Supply local VisDrone model weights with --weights")
+    try:
+        initial_box = load_initial_box(args.annotations) if args.annotations else None
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        parser.error(f"{args.annotations}: {exc}")
     capture = cv2.VideoCapture(str(args.input))
     if not capture.isOpened():
         parser.error(f"Cannot open {args.input}")
@@ -223,7 +268,12 @@ def main():
             replay = Replay(capture, edge, args.class_id)
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
             replay.pause("start")
-            replay.advance(step=True, seed_next=True)
+            replay.advance(step=True, seed_next=True, seed_box=initial_box)
+            if args.fullscreen and replay.frame is not None:
+                # Let Qt show the first frame before requesting fullscreen.
+                replay.display()
+                cv2.waitKey(1)
+                cv2.setWindowProperty(WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
             while True:
                 replay.tick(monotonic())
                 replay.display()

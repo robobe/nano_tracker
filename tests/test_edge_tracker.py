@@ -4,12 +4,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import cv2
 
-from examples.edge_debug import Replay
+from examples.edge_debug import Replay, load_initial_box
 from nanotracker.camera_motion import CameraPose, estimate_motion, map_box
 from nanotracker.edge import Detection, EdgeTracker, _Frame, _History, _motion_gate
 from nanotracker.edge_diagnostics import EdgeLog
@@ -487,6 +487,38 @@ class EdgeTests(unittest.TestCase):
                 log.emit("test_marker")
             records = [json.loads(line) for line in path.read_text().splitlines()]
         self.assertGreater(records[-1]["dropped_records"], 0)
+
+    def test_replay_measures_playback_fps_and_clears_it_on_pause(self):
+        capture = Mock()
+        capture.get.return_value = 30
+        edge = Mock(last_outcome=None)
+        replay = Replay(capture, edge, SEED.class_id)
+        replay.next_due = 0
+        with patch.object(replay, "advance"):
+            for now in (0., .1, .2):
+                replay.tick(now)
+        self.assertEqual(replay.playback_fps, 10)
+        replay.pause()
+        self.assertEqual(replay.playback_fps, 0)
+
+    def test_replay_seeds_frame_zero_from_annotation_without_roi_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "annotations.csv"
+            path.write_text("frame,x,y,width,height\n0,20,20,12,16\n1,ignored\n")
+            box = load_initial_box(path)
+        capture = Mock()
+        capture.read.return_value = (True, IMAGE)
+        capture.get.side_effect = lambda prop: 30 if prop == cv2.CAP_PROP_FPS else 0
+        with EdgeTracker(FakeTracker(), empty_detector) as edge:
+            replay = Replay(capture, edge, SEED.class_id)
+            replay.pause()
+            with patch("examples.edge_debug.cv2.selectROI") as select:
+                replay.advance(step=True, seed_next=True, seed_box=box)
+            select.assert_not_called()
+            self.wait_for(lambda: edge.idle)
+            self.assertEqual(replay.frame_id, 0)
+            self.assertEqual(replay.annotation_box, BOX)
+            np.testing.assert_allclose(edge._snapshot.state.box, BOX)
 
     def test_replay_pause_step_and_rearm_on_confirmed_tracking(self):
         class Capture:

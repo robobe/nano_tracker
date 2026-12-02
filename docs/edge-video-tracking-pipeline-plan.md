@@ -438,7 +438,7 @@ If a measurement for frame 100 finishes after output 103, update the state at fr
 
 ## Debugging and diagnostic logging
 
-Run recorded video through `examples/edge_debug.py` with a deployed VisDrone model and a new local log path. Select the target on the first frame. Press **Space** to Pause or Continue, **N** to step one frame, **R** to select a new seed on the next frame while paused, or **Q** to quit.
+Run recorded video through `examples/edge_debug.py` with a deployed VisDrone model and a new local log path. The Car1 VS Code task passes `--fullscreen --annotations data/car1.csv`. The debugger opens paused and shows the frame 0 annotation as the blue seed box. The CSV supplies only this first box. Without `--annotations`, select the target on the first frame. Press **Space** to pause or continue, **N** to step one frame, **R** to select a new seed on the next frame while paused, or **Q** to quit.
 
 - **Pause** stops reading video after the current submission. Any waiting inference frame is discarded and logged. The active job can finish or reach the 10-second stall deadline. The next unread video frame stays available.
 - **Step** submits exactly one frame after the worker is idle. The preview displays the Kalman estimate in red and the raw NanoTracker result in orange, then shows its inference outcome, score when available, and decision reason. When YOLO runs, its directional search crop is magenta, its selected match is yellow, NanoTracker confirmations are cyan, and resumed tracking is green. Each `measurement_decision` log records `tracker_box`, including rejected NanoTracker results. Another step can start once the inference outcome is ready.

@@ -95,7 +95,10 @@
         "models/visdrone/yolo11s-visdrone.onnx",
         "--class-id",
         "3",
-        "--camera-compensation"
+        "--camera-compensation",
+        "--fullscreen",
+        "--annotations",
+        "data/car1.csv"
       ],
       "options": {
         "cwd": "${workspaceFolder}",
