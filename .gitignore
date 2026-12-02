@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 data/
 models/visdrone/
+models/feartracker/
+third_party/FEARTracker/
+third_party/mobile-vision/
 build/
 dist/
 *.pnnx.*
