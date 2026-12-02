@@ -543,8 +543,9 @@ class EdgeTracker:
             lead = target_size * (cfg.RECOVERY_HINT_CROP_SCALE - 1)
         extra = np.minimum(lead, np.minimum(target_size * cfg.RECOVERY_CROP_MAX_LEAD_TARGETS,
                                            crop_limit - base_size))
-        # Keep the trailing edge anchored while allowing context on stationary axes.
-        before = np.where(velocity < 0, extra, np.where(velocity == 0, extra / 2, 0))
+        trail = extra * cfg.RECOVERY_CROP_BACKWARD_FRACTION
+        forward = extra - trail
+        before = np.where(velocity < 0, forward, np.where(velocity > 0, trail, extra / 2))
         center = np.array([target.x, target.y]) + target_size / 2
         start = center - base_size / 2 - before
         left, top = (max(0, floor(value)) for value in start)
@@ -552,7 +553,8 @@ class EdgeTracker:
         bottom = min(height, ceil(start[1] + base_size[1] + extra[1]), top + int(crop_limit[1]))
         details.update(search_crop=(left, top, max(0, right - left), max(0, bottom - top)),
                        search_velocity=tuple(map(float, velocity)),
-                       search_lead=tuple(map(float, np.where(velocity != 0, extra, 0))),
+                       search_lead=tuple(map(float, np.where(velocity != 0, forward, 0))),
+                       search_trail=tuple(map(float, np.where(velocity != 0, trail, 0))),
                        search_velocity_source="kalman" if hint_box is None else "tracker_hint",
                        appearance_threshold=cfg.RECOVERY_MIN_APPEARANCE,
                        appearance_gap_threshold=cfg.RECOVERY_MIN_APPEARANCE_GAP)
@@ -564,6 +566,8 @@ class EdgeTracker:
         detector_candidates = []
         logged_candidates = []
         rejected = {}
+        predicted_box = predicted.box
+        max_ratio = cfg.RECOVERY_MAX_DIMENSION_RATIO
         for detection in self._detector(pixels[top:bottom, left:right]):
             if detection.class_id != class_id:
                 reason = "class_mismatch"
@@ -578,6 +582,14 @@ class EdgeTracker:
             else:
                 local = detection.box
                 box = BoundingBox(left + local.x, top + local.y, local.width, local.height)
+                size_ratio = (box.width / predicted_box.width, box.height / predicted_box.height)
+                if any(ratio < 1 / max_ratio or ratio > max_ratio for ratio in size_ratio):
+                    reason = "size_gate_failed"
+                    rejected[reason] = rejected.get(reason, 0) + 1
+                    logged_candidates.append(dict(box=box, class_id=detection.class_id,
+                                                  detector_score=float(detection.score), accepted=False,
+                                                  reason=reason, size_ratio=size_ratio))
+                    continue
                 motion_passed = _motion_gate(predicted, box)
                 appearance = float(self._tracker.appearance_similarity(pixels, box))
                 detector_score = float(detection.score)
