@@ -303,6 +303,47 @@ class EdgeTests(unittest.TestCase):
             self.assertEqual(details["rejected_candidates"], {"size_gate_failed": 2})
         tracker.appearance_similarity.assert_not_called()
 
+    def test_yolo_uses_reference_when_prediction_has_shrunk(self):
+        frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+        predicted = _History(_Frame(0, 0., frame), BoundingBox(600, 300, 6, 6), 1).latest
+        tracker = FakeTracker()
+        tracker.appearance_similarity = Mock(return_value=.99)
+        detections = [Detection(BoundingBox(10, 10, 7.5, 6.4), 3, .314)]
+        with EdgeTracker(tracker, lambda _: detections) as edge:
+            details = {}
+            self.assertIsNone(edge._recover(frame, 3, predicted, details, reference_size=(26, 22)))
+            self.assertEqual(details["rejected_candidates"], {"size_gate_failed": 1})
+            self.assertAlmostEqual(details["detections"][0]["area_ratio"], 48 / 572)
+            tracker.appearance_similarity.assert_not_called()
+            detections[:] = [Detection(BoundingBox(10, 10, 28, 24), 3, .9)]
+            result = edge._recover(frame, 3, predicted, details, reference_size=(26, 22))
+            self.assertEqual(result[2:], (28, 24))
+
+    def test_yolo_reference_is_frozen_through_handoff(self):
+        tracker = FakeTracker()
+        healthy = BOX._replace(width=13)
+        score = .99
+        tracker.update = lambda image, *, search_box: (tracker.box, score)
+
+        def detect(crop):
+            h, w = crop.shape[:2]
+            return [Detection(BoundingBox((w - 8) / 2, (h - 8) / 2, 8, 8), 3, .9)]
+        with EdgeTracker(tracker, detect) as edge, patch.object(edge, "_recover", wraps=edge._recover) as recover:
+            for frame_id in range(10):
+                if frame_id == 1:
+                    tracker.box = healthy
+                if frame_id in (2, 7):
+                    score = .1
+                if frame_id == 5:
+                    score = .99
+                edge.submit(frame_id, frame_id * .03, IMAGE, seed=SEED if frame_id == 0 else None)
+                self.wait_for(lambda: edge.idle)
+                if frame_id == 6:
+                    self.assertTrue(edge.last_outcome.accepted)
+                    self.assertFalse(edge._snapshot.recovering)
+            self.assertEqual([c.kwargs["reference_size"] for c in recover.call_args_list],
+                             [healthy[2:], healthy[2:]])
+
     def test_camera_motion_estimates_rigid_transform_and_rejects_low_texture(self):
         gray = np.random.default_rng(2).integers(0, 256, (180, 320), dtype=np.uint8)
         expected = cv2.getRotationMatrix2D((160, 90), 3., 1.)
@@ -401,6 +442,7 @@ class EdgeTests(unittest.TestCase):
 
         with EdgeTracker(FakeTracker(), detect, freshness_seconds=.2) as edge:
             state = _History(_Frame(0, 0., pixels), BOX, 1).latest
+            state.covariance[0, 0] = state.covariance[1, 1] = 1
             edge._recover(pixels, 3, state)
             initial_height, initial_width = crops[-1][1]
             edge._recover(pixels, 3, state.predict(.25))
@@ -420,6 +462,7 @@ class EdgeTests(unittest.TestCase):
         pixels = np.zeros((400, 400, 3), dtype=np.uint8)
         target = BoundingBox(180, 180, 20, 20)
         predicted = _History(_Frame(0, 0., pixels), target, 1).latest
+        predicted.covariance.fill(0)
         predicted.mean[4] = 120
         predicted.mean[5] = -40
         with EdgeTracker(FakeTracker(), empty_detector, freshness_seconds=.2) as edge:
@@ -446,6 +489,20 @@ class EdgeTests(unittest.TestCase):
             predicted.mean[4] = 120
             edge._recover(pixels, 3, predicted, details)
             self.assertEqual(details["search_crop"], (0, 170, 41, 40))
+
+    def test_minimum_crop_can_grow_as_uncertainty_rises_and_box_shrinks(self):
+        pixels = np.zeros((400, 400, 3), dtype=np.uint8)
+        predicted = _History(_Frame(0, 0., pixels), BoundingBox(196, 196, 8, 8), 1).latest
+        with EdgeTracker(FakeTracker(), empty_detector) as edge:
+            details = {}
+            edge._recover(pixels, 3, predicted, details, reference_size=(30, 20))
+            self.assertEqual(details["search_crop"], (170, 180, 60, 40))
+            self.assertEqual(details["search_minimum_size"], [60., 40.])
+            predicted.mean[2] = 4
+            predicted.covariance[0, 0] = predicted.covariance[1, 1] = 900
+            edge._recover(pixels, 3, predicted, details, reference_size=(30, 20))
+            self.assertEqual(details["search_crop"], (130, 130, 140, 140))
+            self.assertEqual(details["search_uncertainty_margin"], [69., 69.])
 
     def test_yolo_retries_around_recent_motion_gate_rejection(self):
         seed = Detection(BoundingBox(100, 100, 12, 16), 3, 1.)

@@ -347,6 +347,7 @@ class EdgeTracker:
         history = selected = snapshot = None
         use_detector = True
         recovery_hint = None
+        reference_size = None
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._closed or self._selection is not None
@@ -358,6 +359,7 @@ class EdgeTracker:
                     history = selected = snapshot = None
                     use_detector = True
                     recovery_hint = None
+                    reference_size = None
                 selection, self._selection = self._selection, None
                 frame = selection[0] if selection else self._pending
                 if self._pending is not None and self._pending.id <= frame.id:
@@ -383,6 +385,7 @@ class EdgeTracker:
                     _, selected = selection
                     self._tracker.init(frame.pixels, selected.box)
                     history = _History(frame, selected.box, self._history_seconds)
+                    reference_size = selected.box[2:]
                     snapshot = _Snapshot(history.latest, frame.id)
                 else:
                     predicted = history.latest.predict(frame.time).in_frame(frame.pose)
@@ -394,7 +397,8 @@ class EdgeTracker:
                         hint_box = None
                         if recovery_hint is not None and frame.time - recovery_hint[0] <= self._freshness:
                             hint_box = map_box(recovery_hint[1], frame.pose)
-                        measurement = self._recover(frame.pixels, selected.class_id, predicted, details, hint_box)
+                        measurement = self._recover(frame.pixels, selected.class_id, predicted, details, hint_box,
+                                                    reference_size=reference_size)
                         reason = details.pop("reason")
                         score = details.pop("score", None)
                     else:
@@ -453,6 +457,8 @@ class EdgeTracker:
                             history = _History(frame, measurement, self._history_seconds)
                         else:
                             history.add(frame, measurement)
+                        if engine == "nanotracker" and not lost:
+                            reference_size = measurement[2:]
                         confirmations = snapshot.confirmations
                         if lost:
                             confirmations = (confirmations + 1 if engine == "nanotracker"
@@ -531,18 +537,20 @@ class EdgeTracker:
                     self.log_event("worker_restarted", previous_target_id=generation,
                                    target_id=self._generation, requires_seed=self._selection is None)
 
-    def _recover(self, pixels, class_id, predicted, details=None, hint_box=None):
+    def _recover(self, pixels, class_id, predicted, details=None, hint_box=None, *, reference_size=None):
         if details is None:
             details = {}
-        match = self._recover_crop(pixels, class_id, predicted, details)
+        if reference_size is None:
+            reference_size = predicted.box[2:]
+        match = self._recover_crop(pixels, class_id, predicted, details, reference_size)
         if hint_box is not None and details["reason"] in ("no_eligible_yolo_match", "empty_yolo_crop"):
             primary = details.copy()
             details.clear()
-            match = self._recover_crop(pixels, class_id, predicted, details, hint_box)
+            match = self._recover_crop(pixels, class_id, predicted, details, reference_size, hint_box)
             details["primary_search"] = primary
         return match
 
-    def _recover_crop(self, pixels, class_id, predicted, details, hint_box=None):
+    def _recover_crop(self, pixels, class_id, predicted, details, reference_size, hint_box=None):
         height, width = pixels.shape[:2]
         target = predicted.box if hint_box is None else hint_box
         velocity = predicted.mean[4:6] if hint_box is None else np.zeros(2)
@@ -550,22 +558,30 @@ class EdgeTracker:
         frame_size = np.array([width, height])
         crop_limit = np.maximum(1, np.floor(frame_size * cfg.RECOVERY_CROP_MAX_FRAME_FRACTION))
         base_size = np.minimum(target_size, crop_limit)
-        lead = np.maximum.reduce((np.abs(velocity) * cfg.RECOVERY_CROP_LEAD_SECONDS,
-                                  cfg.RECOVERY_CROP_SIGMA * np.asarray(predicted.position_std),
-                                  target_size))
-        if hint_box is not None:
-            lead = target_size * (cfg.RECOVERY_HINT_CROP_SCALE - 1)
-        extra = np.minimum(lead, np.minimum(target_size * cfg.RECOVERY_CROP_MAX_LEAD_TARGETS,
-                                           crop_limit - base_size))
-        trail = extra * cfg.RECOVERY_CROP_BACKWARD_FRACTION
-        forward = extra - trail
-        before = np.where(velocity < 0, forward, np.where(velocity > 0, trail, extra / 2))
+        room = crop_limit - base_size
+        if hint_box is None:
+            minimum = np.minimum(np.asarray(reference_size) * cfg.RECOVERY_CROP_MIN_REFERENCE_SCALE, crop_limit)
+            uncertainty = np.minimum(cfg.RECOVERY_CROP_SIGMA * np.asarray(predicted.position_std), room / 2)
+            motion = np.maximum(np.abs(velocity) * cfg.RECOVERY_CROP_LEAD_SECONDS, target_size)
+            motion = np.minimum(motion, np.minimum(target_size * cfg.RECOVERY_CROP_MAX_LEAD_TARGETS,
+                                                   room - 2 * uncertainty))
+            padding = np.maximum(0, minimum - base_size - 2 * uncertainty - motion) / 2
+        else:
+            minimum, uncertainty, motion = np.zeros((3, 2))
+            padding = np.minimum(target_size * (cfg.RECOVERY_HINT_CROP_SCALE - 1), room) / 2
+        trail = motion * cfg.RECOVERY_CROP_BACKWARD_FRACTION
+        forward = motion - trail
+        before = uncertainty + padding + np.where(velocity < 0, forward, np.where(velocity > 0, trail, motion / 2))
+        crop_size = base_size + 2 * (uncertainty + padding) + motion
         center = np.array([target.x, target.y]) + target_size / 2
         start = center - base_size / 2 - before
         left, top = (max(0, floor(value)) for value in start)
-        right = min(width, ceil(start[0] + base_size[0] + extra[0]), left + int(crop_limit[0]))
-        bottom = min(height, ceil(start[1] + base_size[1] + extra[1]), top + int(crop_limit[1]))
+        right = min(width, ceil(start[0] + crop_size[0]), left + int(crop_limit[0]))
+        bottom = min(height, ceil(start[1] + crop_size[1]), top + int(crop_limit[1]))
         details.update(search_crop=(left, top, max(0, right - left), max(0, bottom - top)),
+                       search_minimum_size=minimum.tolist() if hint_box is None else None,
+                       search_uncertainty_margin=uncertainty.tolist(),
+                       recovery_reference_size=tuple(map(float, reference_size)),
                        search_velocity=tuple(map(float, velocity)),
                        search_lead=tuple(map(float, np.where(velocity != 0, forward, 0))),
                        search_trail=tuple(map(float, np.where(velocity != 0, trail, 0))),
@@ -580,8 +596,8 @@ class EdgeTracker:
         detector_candidates = []
         logged_candidates = []
         rejected = {}
-        predicted_box = predicted.box
         max_ratio = cfg.RECOVERY_MAX_DIMENSION_RATIO
+        reference_width, reference_height = reference_size
         for detection in self._detector(pixels[top:bottom, left:right]):
             if detection.class_id != class_id:
                 reason = "class_mismatch"
@@ -596,13 +612,15 @@ class EdgeTracker:
             else:
                 local = detection.box
                 box = BoundingBox(left + local.x, top + local.y, local.width, local.height)
-                size_ratio = (box.width / predicted_box.width, box.height / predicted_box.height)
-                if any(ratio < 1 / max_ratio or ratio > max_ratio for ratio in size_ratio):
+                size_ratio = (box.width / reference_width, box.height / reference_height)
+                area_ratio = size_ratio[0] * size_ratio[1]
+                if (area_ratio < cfg.RECOVERY_MIN_REFERENCE_AREA_RATIO
+                        or any(ratio < 1 / max_ratio or ratio > max_ratio for ratio in size_ratio)):
                     reason = "size_gate_failed"
                     rejected[reason] = rejected.get(reason, 0) + 1
                     logged_candidates.append(dict(box=box, class_id=detection.class_id,
                                                   detector_score=float(detection.score), accepted=False,
-                                                  reason=reason, size_ratio=size_ratio))
+                                                  reason=reason, size_ratio=size_ratio, area_ratio=area_ratio))
                     continue
                 motion_passed = _motion_gate(predicted, box)
                 appearance = float(self._tracker.appearance_similarity(pixels, box))

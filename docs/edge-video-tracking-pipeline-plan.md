@@ -85,13 +85,14 @@ flowchart LR
     Latest --> Worker["Single inference worker"]
     Worker -->|"Frame and predicted search box"| Nano["NanoTracker"]
     Worker -->|"YOLO recovery turn while lost"| Crop["Crop frame K around its Kalman prediction"]
-    Crop -->|"Predicted target box plus forward margin"| YOLO["VisDrone YOLO"]
+    Crop -->|"Minimum size, uncertainty, and directional margin"| YOLO["VisDrone YOLO"]
     Nano --> Disagreement{"While tracking or coasting, is a valid high score box below 0.50 IoU?"}
     Disagreement -->|"Yes, within history window"| Lost["Hold Kalman state and mark lost"]
     Lost -->|"On the next inference frame"| Crop
     Disagreement -->|"No, or already recovering"| Validate["Validate measurement in frame K coordinates"]
     YOLO -->|"Add crop origin to each candidate box"| Map["Candidates in frame K coordinates"]
-    Map --> Validate
+    Map --> Size["Check against frozen reference size"]
+    Size --> Validate
     Validate --> Transform["Map accepted center into stabilized coordinates using pose K"]
     Transform --> History["Kalman history in stabilized coordinates"]
     History --> Publish
@@ -111,9 +112,9 @@ flowchart LR
 - **Latest pending frame.** Holds one frame for inference. A newer submission replaces the waiting frame while the worker finishes its current job.
 - **Single inference worker.** Takes the newest pending frame and runs NanoTracker or, on a recovery turn while lost, VisDrone YOLO.
 - **NanoTracker.** Searches near the predicted box using the selected target’s template and returns a candidate box and score.
-- **Crop frame K around its Kalman prediction.** Splits the extra margin 70% along Kalman velocity and 30% behind it, then clips the bounded crop to the image. Frame K is the source frame chosen for inference.
+- **Crop frame K around its Kalman prediction.** Give uncertainty room on both sides, split the motion margin 70% along Kalman velocity and 30% behind it, and pad to twice the last reliable box dimensions when needed. Apply the frame cap and clip to the image.
 - **VisDrone YOLO.** Searches the crop for detections and returns candidate boxes in crop coordinates.
-- **Candidates in frame K coordinates.** Adds the crop’s top-left offset to each returned box so validation and Kalman use full-frame coordinates.
+- **Candidates in frame K coordinates.** Adds the crop’s top-left offset to each returned box so validation and Kalman use full-frame coordinates. Reject candidate size mismatches against the frozen reference before computing appearance.
 - **Tracker–prediction disagreement.** Compare the NanoTracker box with the Kalman box for the same frame in image coordinates. If the box passes the score threshold but has IoU below 0.50, reject it, clear the tracker hint, and send the next eligible job to YOLO. Expired results cannot trigger this transition. The decision records `tracker_prediction_iou`, `tracker_prediction_iou_threshold`, and `tracker_prediction_iou_low` when the trigger fires.
 - **Measurement validation and history.** Check the frame-space box, then map the accepted center through the inverse source-frame pose before correcting Kalman at the capture timestamp. The filter stores stabilized center and velocity. Project center, velocity and covariance back to image coordinates for search and publication. The rigid transform leaves area and aspect ratio as measured.
 - **Predict search box for the next inference frame.** Projects the corrected state to the next selected frame’s capture time. NanoTracker uses this prediction to position its search.
@@ -179,9 +180,11 @@ Acquisition starts when the caller submits a user-selected box or an explicit an
 
 Coast following one ordinary rejection. A fresh low-IoU disagreement enters recovery immediately. After two consecutive rejected inference jobs or excessive measurement age, alternate YOLO and NanoTracker recovery. Use a configured freshness threshold based on the healthy measurement interval. Continue returning estimates during loss. Tag work with the selection generation, and bound pending frames and history. Correct delayed results at capture time. Already returned outputs remain immutable.
 
-On each YOLO turn, start with the predicted box at the capture time of frame K. Along each moving axis, split the extra margin 70% in the direction of Kalman velocity and 30% behind the predicted box. The margin budget is the largest of one target dimension, three position standard deviations, or the estimated travel over 0.25 seconds. Along a stationary axis, split the extra room evenly. Limit the extra room to twice the target dimension and the entire crop to 35% of the frame dimension on each axis. If the predicted box itself exceeds that limit, narrow it around its center before adding context. Clip the crop to frame K without redistributing clipped margins, then add its origin to returned boxes. The log records the margins before clipping as `search_lead` and `search_trail`. Both are zero on stationary axes because those margins have no direction. If that crop is empty or yields no eligible match, retry once around a fresh high score NanoTracker box rejected by the motion gate before loss. The fallback is 1.5 times the hint dimensions, subject to the same frame cap. An appearance match on this retry restarts Kalman from the detector box with zero velocity. The usual two fresh NanoTracker confirmations still apply. See the [Car1 frame 344 recovery report](car1-frame-344-recovery-report.md).
+On each YOLO turn, start with the predicted box in frame K. Add three position standard deviations on each side first. Spend any remaining room on the motion margin, capped at twice the predicted dimension. Split this margin 70% along motion and 30% behind, or evenly on stationary axes. Pad evenly if the crop is still below twice the last reliable NanoTracker box width or height. The 35% frame cap per axis takes priority, and clipping at the image boundary can reduce the resulting crop. The reference starts at the seed, refreshes only after an accepted NanoTracker update during tracking or coasting, and stays fixed during recovery and confirmation. Log `search_minimum_size`, `search_uncertainty_margin`, `search_lead`, `search_trail`, and the actual `search_crop`.
 
-The recovery appearance gate is 0.40, lowered from 0.65 after reviewing Car1 recovery candidates. A test at 0.35 reduced the mean IoU substantially, so keep 0.40 until further validation supports another value. Before appearance scoring, require each YOLO box dimension to be between one quarter and four times the corresponding Kalman predicted dimension. Apply this check to both crops and log size failures as `size_gate_failed`. Detections that pass the size check can still override the full motion gate through appearance, with the normal appearance gap required when multiple candidates pass. If appearance rejects the only class-matching, motion-gated detection and its detector confidence is at least 0.70, accept it as a unique high-confidence recovery candidate. Every YOLO candidate is included in the diagnostic decision with its box, class, detector score, appearance score when evaluated, and rejection reason. When a candidate passes the appearance gate, initialize NanoTracker from that verified box so it can track the recovered appearance. A detector-confidence-only fallback does not replace the NanoTracker template.
+If the primary search yields no eligible match or is empty, retry once around a fresh NanoTracker hint rejected by the motion gate before loss. The hint crop remains symmetric at 1.5 times the hint dimensions, subject to the same frame cap. An appearance match on this retry restarts Kalman from the detection with zero velocity, and the two NanoTracker confirmations still apply.
+
+The recovery appearance gate is 0.40, lowered from 0.65 after reviewing Car1 recovery candidates. A test at 0.35 reduced the mean IoU substantially, so keep 0.40 until further validation supports another value. Before appearance scoring, require each YOLO box dimension to be between one quarter and four times the frozen reference dimension and its area to be at least 15% of the reference area. Apply this check to both crops and log `size_gate_failed` with the width, height, and area ratios. Detections that pass the size check can still override the full motion gate through appearance, with the normal appearance gap required when multiple candidates pass. If appearance rejects the only class-matching, motion-gated detection and its detector confidence is at least 0.70, accept it as a unique high-confidence recovery candidate. Every YOLO candidate is included in the diagnostic decision with its box, class, detector score, appearance score when evaluated, and rejection reason. When a candidate passes the appearance gate, initialize NanoTracker from that verified box so it can track the recovered appearance. A detector-confidence-only fallback does not replace the NanoTracker template.
 
 The Kalman state has seven values and a 7 × 7 covariance matrix.
 
@@ -224,7 +227,9 @@ Define the pipeline’s tunable values as named, read-only constants in `nanotra
 | `RECOVERY_CROP_MAX_LEAD_TARGETS` | 2.0 | Cap directional extension by target dimensions. |
 | `RECOVERY_CROP_BACKWARD_FRACTION` | 0.30 | Share of the extra margin behind the predicted box on each moving axis. |
 | `RECOVERY_CROP_MAX_FRAME_FRACTION` | 0.35 | Maximum crop width and height as a fraction of the corresponding frame dimension. |
-| `RECOVERY_MAX_DIMENSION_RATIO` | 4.0 | Maximum ratio in either direction between each YOLO box dimension and the predicted dimension. |
+| `RECOVERY_CROP_MIN_REFERENCE_SCALE` | 2.0 | Minimum primary crop dimensions relative to the frozen reference box, subject to frame cap and clipping. |
+| `RECOVERY_MIN_REFERENCE_AREA_RATIO` | 0.15 | Minimum YOLO candidate area relative to the frozen reference box. |
+| `RECOVERY_MAX_DIMENSION_RATIO` | 4.0 | Maximum ratio in either direction between each YOLO box dimension and the frozen reference dimension. |
 | `RECOVERY_MIN_APPEARANCE` | 0.40 | Minimum appearance similarity for normal recovery candidates. |
 | `RECOVERY_MIN_DETECTOR_SCORE` | 0.70 | Minimum detector confidence for the unique-candidate fallback when appearance is below its gate. |
 | `RECOVERY_MIN_APPEARANCE_GAP` | 0.10 | Minimum appearance advantage over the second-best YOLO candidate. |
