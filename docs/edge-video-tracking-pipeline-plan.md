@@ -2,64 +2,6 @@
 
 The pipeline implements NanoTracker confirmation, a restartable inference worker, and recorded-video debugging. The verification section records earlier prototype measurements.
 
-## Requirements
-
-### Models and inputs
-
-| Purpose | Local files | Setup |
-| --- | --- | --- |
-| NanoTracker on CPU or NVIDIA CUDA | `models/nanotrackv3/nanotrack_backbone.onnx` and `models/nanotrackv3/nanotrack_head.onnx` | Both models are included in the repository. |
-| NanoTracker on RK3566 | `models/nanotrackv3_rknn_rk3566/` | The template backbone, search backbone, and head are included in the repository and standard wheel. |
-| VisDrone recovery | `models/visdrone/yolo11s-visdrone.onnx` | Download the pinned RISEF YOLO11s ONNX export below. Its model card lists AGPL-3.0. Use `--class-id 3` for cars with this export. |
-| Recorded-video debugging | `data/car1.mp4`, `data/car4.mp4`, or another local video | A desktop display and an OpenCV build with GUI support are required. Draw the initial target box in the debugger. |
-
-The detector is a community model trained on VisDrone. The published metadata lists a 640-pixel input size and ten VisDrone classes. [Model card](https://huggingface.co/RISEF/yolov11s-visdrone)
-
-```bash
-mkdir -p models/visdrone
-curl --fail --location --retry 3 \
-  'https://huggingface.co/RISEF/yolov11s-visdrone/resolve/16d8d1709ae6fd7a9920398fbed5612e6208e0f0/weights/best.onnx' \
-  --output models/visdrone/yolo11s-visdrone.onnx.part &&
-printf '%s\n' '5abd18e5b630c330e68fe56b2bdc3875b10fbea07fe6912bde3cb9e68b58ca23  models/visdrone/yolo11s-visdrone.onnx.part' |
-  sha256sum --check &&
-mv -n models/visdrone/yolo11s-visdrone.onnx.part models/visdrone/yolo11s-visdrone.onnx
-```
-
-### Workstation dependencies
-
-Run from the repository root. The commands below reproduce the tested Python 3.11 workstation setup. The base install supplies NumPy, OpenCV, and PyYAML. Ultralytics uses CPU PyTorch and ONNX Runtime for detector inference in this setup. [Ultralytics installation](https://docs.ultralytics.com/quickstart) · [PyTorch wheel versions](https://pytorch.org/get-started/previous-versions/)
-
-```bash
-uv sync --inexact
-uv pip install --index-url https://download.pytorch.org/whl/cpu \
-  'torch==2.11.0+cpu' 'torchvision==0.26.0+cpu'
-uv pip install 'ultralytics==8.4.224' 'onnx==1.23.2'
-```
-
-Choose one ONNX Runtime package per environment. The GPU package supplies both CPU and CUDA execution providers. The tested CUDA configuration uses an NVIDIA RTX 5070 Laptop GPU, driver 580.178.04, and ONNX Runtime GPU 1.30.0. In that configuration `--engine onnx_cuda` runs NanoTracker on CUDA while the VisDrone detector runs on CPU. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
-
-```bash
-# CPU-only workstation
-uv pip install 'onnxruntime==1.30.0'
-
-# NVIDIA workstation with compatible driver and CUDA 13 libraries
-uv pip install 'onnxruntime-gpu[cuda,cudnn]==1.30.0'
-```
-
-Launch the debugger with `--no-sync` so the project runner keeps the separately installed inference dependencies.
-
-```bash
-uv run --no-sync python examples/edge_debug.py --input data/car1.mp4 \
-  --engine onnx_cuda --weights models/visdrone/yolo11s-visdrone.onnx \
-  --class-id 3
-```
-
-Use `--engine onnx` for CPU NanoTracker. The debugger creates a timestamped diagnostic log under `build/`. Pass `--log PATH` to select another new file.
-
-### RK3566 board
-
-Use a board with an enabled RK3566 NPU runtime and a matching ARM64 RKNN Toolkit Lite2 wheel. The Python 3.11 wheel for Toolkit Lite2 2.3.2 is staged in this checkout under `data/edge-prerequisites/`. Install it on the board and use `--engine rk3566`. The VisDrone ONNX detector still needs ARM64-compatible Ultralytics, PyTorch, and ONNX Runtime packages on that board. Board installation and timing remain unverified. [Radxa board setup](radxa-zero3w-rknn.md) · [Rockchip Toolkit Lite2 packages](https://github.com/airockchip/rknn-toolkit2/tree/v2.3.2/rknn-toolkit-lite2/packages)
-
 ## Pipeline at a glance
 
 - **Capture and select.** Submit each frame with its ID and capture timestamp. To start tracking, supply the selected object’s box and class on the matching frame.
@@ -204,6 +146,20 @@ After YOLO corrects the filter, keep the target `lost` until two accepted NanoTr
 
 Use the history window to decide whether a delayed measurement can still correct Kalman. A YOLO match within that window can guide the retry even when its measurement age already exceeds the freshness limit. Keep publishing `lost` until NanoTracker supplies an accepted measurement within the freshness limit. A failed or stale confirmation sends the worker back to its next YOLO recovery turn.
 
+## Conditions for YOLO recovery and handoff
+
+The pipeline enters `lost` through any of these paths:
+
+- **Immediate tracker–prediction disagreement.** While tracking or coasting, NanoTracker returns a valid positive-size box with score at least `TRACKER_MIN_SCORE` (`0.90`), but its IoU with the Kalman prediction for that frame is below `TRACKER_MIN_PREDICTION_IOU` (`0.50`). If the result is older than `MEASUREMENT_HISTORY_SECONDS` (`1.0 s`), it is discarded as stale and cannot trigger this path.
+- **Repeated rejection.** During tracking or coasting, two consecutive inference jobs fail to produce an accepted NanoTracker measurement. Examples include a low score, invalid box, failed motion gate, or inference error. A single ordinary rejection reports `coasting` while the last measurement is still fresh. A YOLO attempt with no eligible detection is a failed recovery attempt and keeps the already-lost target in recovery.
+- **Measurement timeout.** The latest accepted measurement becomes older than `MEASUREMENT_FRESHNESS_SECONDS` (`0.40 s`). The status check uses a strict `>` comparison, so the transition occurs once the age exceeds 0.40 seconds.
+
+When the target is lost, the next eligible worker job runs YOLO if the detector turn is due and there is no NanoTracker confirmation in progress. A YOLO attempt is followed by NanoTracker; a failed NanoTracker attempt makes YOLO eligible again. After the first fresh NanoTracker confirmation, the next job remains NanoTracker so it can supply the second confirmation. A worker restart returns the pipeline to `acquiring` and requires a new seed rather than starting YOLO recovery without a target template.
+
+YOLO first searches the bounded Kalman crop. If a recent NanoTracker box was rejected by the motion gate before loss and the primary crop is empty or has no eligible match, it retries once around that hint. A low-IoU disagreement clears that hint. YOLO candidates must match the target class, have valid dimensions, pass the frozen-reference size gate, and then pass the appearance or unique high-confidence rule described above. A verified appearance match can override the motion gate; when multiple candidates pass appearance, the best candidate must lead the runner-up by at least `RECOVERY_MIN_APPEARANCE_GAP` (`0.10`).
+
+An accepted YOLO box is applied at its source frame timestamp if it is within the history window. It guides the next NanoTracker search but does not by itself change the public state from `lost`. A fresh NanoTracker result must have score at least `0.90`, pass the Kalman motion gate and recovery appearance gate (`0.40`), and arrive within `0.40 s`. Two consecutive confirmations return the pipeline to `tracking`. A failed, invalid, low-score, or stale confirmation resets the count and resumes alternating recovery attempts.
+
 ## Pipeline constants
 
 Camera compensation is opt-in via `EdgeTracker(camera_compensation=True)` or the debugger flag `--camera-compensation`. The Car1 debug task enables it. The camera worker uses the `CAMERA_MOTION_*` constants in `edge_config.py`. A rigid fit requires at least 12 inliers and 50% support. The log records the pose source frame and age on each result and decision. The `camera_motion` event records translation, rotation, inliers and the fit decision. The magenta arrow shows the estimated motion of the target relative to the background, projected into the search frame.
@@ -228,6 +184,7 @@ Define the pipeline’s tunable values as named, read-only constants in `nanotra
 | `RECOVERY_CROP_BACKWARD_FRACTION` | 0.30 | Share of the extra margin behind the predicted box on each moving axis. |
 | `RECOVERY_CROP_MAX_FRAME_FRACTION` | 0.35 | Maximum crop width and height as a fraction of the corresponding frame dimension. |
 | `RECOVERY_CROP_MIN_REFERENCE_SCALE` | 2.0 | Minimum primary crop dimensions relative to the frozen reference box, subject to frame cap and clipping. |
+| `RECOVERY_HINT_CROP_SCALE` | 1.5 | Scale the fallback crop around a rejected NanoTracker hint. |
 | `RECOVERY_MIN_REFERENCE_AREA_RATIO` | 0.15 | Minimum YOLO candidate area relative to the frozen reference box. |
 | `RECOVERY_MAX_DIMENSION_RATIO` | 4.0 | Maximum ratio in either direction between each YOLO box dimension and the frozen reference dimension. |
 | `RECOVERY_MIN_APPEARANCE` | 0.40 | Minimum appearance similarity for normal recovery candidates. |
@@ -425,6 +382,38 @@ sequenceDiagram
 - **Frame 306 is the first NanoTracker retry in this example.** The worker uses the corrected Kalman state to search frame 306, while the frame 306 result already returned to the caller stays fixed.
 - **Frame 307 still reports `lost`.** The prediction already incorporates the YOLO correction. Frame 308 reports `tracking` if NanoTracker’s frame 306 result passes the recovery checks and is still fresh.
 
+## Car1 loss and recovery, frames 132–137
+
+This short successful handoff comes from `build/edge-debug-20261202-131347-273343.jsonl` (run `24c2dee4ef394f5d9c84271f41a605fe`), using CUDA NanoTracker, CPU VisDrone YOLO, camera-motion compensation, and 10 FPS Car1 video. Boxes are full-frame `(x, y, width, height)` pixels, rounded to one decimal. The screenshot sequence and per-frame walkthrough are saved under `/home/user/Pictures/Screenshots/car1-loss-to-handoff.md`.
+
+![Six Car1 debugger frames showing loss, YOLO selection, NanoTracker confirmation, and resumed tracking.](images/car1-recovery-visual.png)
+
+Red is the published Kalman box, orange is a NanoTracker result, magenta is the YOLO crop, yellow is the selected YOLO match, cyan is confirmation 2, and green marks completed handoff.
+
+### Frame 132 — mismatch triggers recovery
+
+Published status is `tracking` with Kalman box `(672.7, 392.2, 40.9, 41.4)`. NanoTracker returns `(657.1, 392.8, 40.8, 42.0)` with score `1.000`, but tracker-to-prediction IoU is `0.432`, below the `0.50` gate. The result is rejected and recovery is scheduled.
+
+### Frame 133 — loss is published
+
+The frame 132 rejection is committed. Status changes to `lost`, and the Kalman prediction `(677.1, 392.7, 40.9, 41.4)` advances from the last accepted measurement at frame 131. The worker starts YOLO recovery.
+
+### Frame 134 — YOLO selects the likely car
+
+The published prediction is `(677.8, 392.2, 40.8, 41.3)`. YOLO searches crop `(648, 346, 117, 118)` and returns two class-3 candidates. A is `(659.3, 419.1, 36.3, 15.3)`, detector score `0.338`, appearance `0.482`. It stays eligible by appearance despite failing the motion gate, but ranks below B. B is `(658.9, 393.8, 35.6, 37.9)`, detector score `0.250`, appearance `0.810`, and leads A by `0.328`. This passes the `0.40` appearance threshold and `0.10` ambiguity gap, so B initializes NanoTracker. The public result remains `lost` pending confirmation.
+
+### Frame 135 — first NanoTracker confirmation
+
+The published box comes from YOLO’s frame 134 measurement: `(662.6, 393.8, 36.9, 38.0)`, still `lost`. NanoTracker returns `(657.9, 395.0, 36.9, 38.1)`, score `1.000`, appearance `0.968`. It is fresh confirmation `1/2`.
+
+### Frame 136 — second confirmation completes
+
+The published box uses the accepted frame 135 measurement: `(657.4, 394.6, 36.2, 37.3)`, still `lost`. NanoTracker returns `(658.0, 396.8, 35.8, 37.3)`, score `1.000`, appearance `0.945`. Confirmation `2/2` completes after this frame was published.
+
+### Frame 137 — tracking resumes
+
+The frame 136 confirmation is committed. Status returns to `tracking` with box `(655.1, 396.1, 35.3, 36.5)`. NanoTracker passes normal checks with tracker-to-prediction IoU `0.782`.
+
 ## Runtime interface
 
 Use `nanotracker.edge.EdgeTracker` as a context manager. Pass `inference_factory` a spawn-compatible callable that builds a NanoTracker and a detector in the restartable worker. The detector accepts a BGR crop and returns class IDs, confidence, and boxes in that crop’s pixel coordinates. A caller can also pass prebuilt models for in-process evaluation. Automatic termination of a hung inference call requires the process worker. The `nanotracker.yolo.VisDroneYOLO` adapter wraps an already loaded Ultralytics detection model. Supply VisDrone-trained weights and choose the inference runtime for the board. The detector class IDs must match the seed's class ID. [Ultralytics detection results](https://docs.ultralytics.com/tasks/detect/)
@@ -476,6 +465,10 @@ The writer uses a bounded background queue. A sequence gap and the next record�
 - Verify that one debug step consumes one frame and waits for its outcome. Parse a JSON Lines trace through YOLO recovery and NanoTracker confirmation, then verify that slow log writes leave frame submission responsive.
 - Measure visual update rate, measurement age, time to reacquire, and wrong-target recoveries. Include an ambiguous same-class detection, a stale YOLO correction, and a failed NanoTracker confirmation. Set board-specific latency and recovery acceptance limits before tuning the constants.
 
+## To do
+
+- Compare YOLO input sizes 512 and 416 against 640 on Car1 and Car4. Record detector/recovery accuracy and inference time before changing `YOLO_INPUT_SIZE`.
+
 ## Verification results
 
 A workstation replay submitted 60 synthetic 1280×720 frames per run at 30 FPS. Every run returned 60 ordered results.
@@ -504,3 +497,61 @@ The 30 Hz check ran two pairs of 240-frame replays paced at 30 Hz with 30 Hz cap
 | 2 | On | 240 | 1.419 ms | 2.394 ms | 196 |
 
 Both pairs met the host submission budget after reducing the camera sampling ceiling from 15 to 12 Hz. Completed inference jobs exclude the seed and include the final drained job. Compensation changed the mix of NanoTracker and YOLO jobs, so these counts measure end-to-end pipeline throughput on the replay. They do not isolate model speed. Edge hardware timing remains unmeasured. Local diagnostic traces are in `build/camera-motion-car1-*.jsonl` and `build/camera-motion-30hz-tuned-*.jsonl`.
+
+## Requirements
+
+### Models and inputs
+
+| Purpose | Local files | Setup |
+| --- | --- | --- |
+| NanoTracker on CPU or NVIDIA CUDA | `models/nanotrackv3/nanotrack_backbone.onnx` and `models/nanotrackv3/nanotrack_head.onnx` | Both models are included in the repository. |
+| NanoTracker on RK3566 | `models/nanotrackv3_rknn_rk3566/` | The template backbone, search backbone, and head are included in the repository and standard wheel. |
+| VisDrone recovery | `models/visdrone/yolo11s-visdrone.onnx` | Download the pinned RISEF YOLO11s ONNX export below. Its model card lists AGPL-3.0. Use `--class-id 3` for cars with this export. |
+| Recorded-video debugging | `data/car1.mp4`, `data/car4.mp4`, or another local video | A desktop display and an OpenCV build with GUI support are required. Draw the initial target box in the debugger. |
+
+The detector is a community model trained on VisDrone. The published metadata lists a 640-pixel input size and ten VisDrone classes. [Model card](https://huggingface.co/RISEF/yolov11s-visdrone)
+
+```bash
+mkdir -p models/visdrone
+curl --fail --location --retry 3 \
+  'https://huggingface.co/RISEF/yolov11s-visdrone/resolve/16d8d1709ae6fd7a9920398fbed5612e6208e0f0/weights/best.onnx' \
+  --output models/visdrone/yolo11s-visdrone.onnx.part &&
+printf '%s\n' '5abd18e5b630c330e68fe56b2bdc3875b10fbea07fe6912bde3cb9e68b58ca23  models/visdrone/yolo11s-visdrone.onnx.part' |
+  sha256sum --check &&
+mv -n models/visdrone/yolo11s-visdrone.onnx.part models/visdrone/yolo11s-visdrone.onnx
+```
+
+### Workstation dependencies
+
+Run from the repository root. The commands below reproduce the tested Python 3.11 workstation setup. The base install supplies NumPy, OpenCV, and PyYAML. Ultralytics uses CPU PyTorch and ONNX Runtime for detector inference in this setup. [Ultralytics installation](https://docs.ultralytics.com/quickstart) · [PyTorch wheel versions](https://pytorch.org/get-started/previous-versions/)
+
+```bash
+uv sync --inexact
+uv pip install --index-url https://download.pytorch.org/whl/cpu \
+  'torch==2.11.0+cpu' 'torchvision==0.26.0+cpu'
+uv pip install 'ultralytics==8.4.224' 'onnx==1.23.2'
+```
+
+Choose one ONNX Runtime package per environment. The GPU package supplies both CPU and CUDA execution providers. The tested CUDA configuration uses an NVIDIA RTX 5070 Laptop GPU, driver 580.178.04, and ONNX Runtime GPU 1.30.0. In that configuration `--engine onnx_cuda` runs NanoTracker on CUDA while the VisDrone detector runs on CPU. [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)
+
+```bash
+# CPU-only workstation
+uv pip install 'onnxruntime==1.30.0'
+
+# NVIDIA workstation with compatible driver and CUDA 13 libraries
+uv pip install 'onnxruntime-gpu[cuda,cudnn]==1.30.0'
+```
+
+Launch the debugger with `--no-sync` so the project runner keeps the separately installed inference dependencies.
+
+```bash
+uv run --no-sync python examples/edge_debug.py --input data/car1.mp4 \
+  --engine onnx_cuda --weights models/visdrone/yolo11s-visdrone.onnx \
+  --class-id 3
+```
+
+Use `--engine onnx` for CPU NanoTracker. The debugger creates a timestamped diagnostic log under `build/`. Pass `--log PATH` to select another new file.
+
+### RK3566 board
+
+Use a board with an enabled RK3566 NPU runtime and a matching ARM64 RKNN Toolkit Lite2 wheel. The Python 3.11 wheel for Toolkit Lite2 2.3.2 is staged in this checkout under `data/edge-prerequisites/`. Install it on the board and use `--engine rk3566`. The VisDrone ONNX detector still needs ARM64-compatible Ultralytics, PyTorch, and ONNX Runtime packages on that board. Board installation and timing remain unverified. [Radxa board setup](radxa-zero3w-rknn.md) · [Rockchip Toolkit Lite2 packages](https://github.com/airockchip/rknn-toolkit2/tree/v2.3.2/rknn-toolkit-lite2/packages)
