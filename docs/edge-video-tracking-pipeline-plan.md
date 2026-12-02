@@ -65,7 +65,7 @@ Use a board with an enabled RK3566 NPU runtime and a matching ARM64 RKNN Toolkit
 - **Capture and select.** Submit each frame with its ID and capture timestamp. To start tracking, supply the selected object’s box and class on the matching frame.
 - **Publish at camera rate.** Each submission returns one result. During acquisition the box is empty. Once initialized, Kalman predicts the box at each frame’s capture time, so a steady 30 FPS input gives 30 results per second even when inference takes longer than 33 ms.
 - **Track the latest frame.** A single worker finishes its current job, then takes the newest pending frame. NanoTracker searches around the Kalman prediction. A valid box with a score of at least 0.90 must also pass the motion check to update the filter.
-- **Recognize loss.** Kalman keeps predicting after a rejected measurement. Two consecutive rejections or an accepted measurement older than the configured freshness limit mark the target as lost.
+- **Recognize loss.** Kalman keeps predicting after a rejected measurement. A valid high score tracker result with tracker–prediction IoU below 0.50 can mark the target lost immediately. Otherwise two consecutive rejections or an accepted measurement older than the configured freshness limit mark the target lost.
 - **Recover the target.** While lost, the worker alternates VisDrone YOLO and NanoTracker. YOLO searches a bounded crop around the predicted box, with 70% of the extra room along Kalman velocity and 30% behind it.
 - **Confirm recovery.** An accepted YOLO box corrects Kalman at the source frame’s capture time and guides NanoTracker’s next search. The output stays `lost` until NanoTracker accepts a fresh measurement that also passes the recovery appearance check.
 - **Detect stalled inference.** After 10 seconds of unfinished inference, publish `stalled` while the application restarts the inference worker. Frame results continue at the input cadence.
@@ -86,7 +86,10 @@ flowchart LR
     Worker -->|"Frame and predicted search box"| Nano["NanoTracker"]
     Worker -->|"YOLO recovery turn while lost"| Crop["Crop frame K around its Kalman prediction"]
     Crop -->|"Predicted target box plus forward margin"| YOLO["VisDrone YOLO"]
-    Nano --> Validate["Validate measurement in frame K coordinates"]
+    Nano --> Disagreement{"While tracking or coasting, is a valid high score box below 0.50 IoU?"}
+    Disagreement -->|"Yes, within history window"| Lost["Hold Kalman state and mark lost"]
+    Lost -->|"On the next inference frame"| Crop
+    Disagreement -->|"No, or already recovering"| Validate["Validate measurement in frame K coordinates"]
     YOLO -->|"Add crop origin to each candidate box"| Map["Candidates in frame K coordinates"]
     Map --> Validate
     Validate --> Transform["Map accepted center into stabilized coordinates using pose K"]
@@ -111,6 +114,7 @@ flowchart LR
 - **Crop frame K around its Kalman prediction.** Splits the extra margin 70% along Kalman velocity and 30% behind it, then clips the bounded crop to the image. Frame K is the source frame chosen for inference.
 - **VisDrone YOLO.** Searches the crop for detections and returns candidate boxes in crop coordinates.
 - **Candidates in frame K coordinates.** Adds the crop’s top-left offset to each returned box so validation and Kalman use full-frame coordinates.
+- **Tracker–prediction disagreement.** Compare the NanoTracker box with the Kalman box for the same frame in image coordinates. If the box passes the score threshold but has IoU below 0.50, reject it, clear the tracker hint, and send the next eligible job to YOLO. Expired results cannot trigger this transition. The decision records `tracker_prediction_iou`, `tracker_prediction_iou_threshold`, and `tracker_prediction_iou_low` when the trigger fires.
 - **Measurement validation and history.** Check the frame-space box, then map the accepted center through the inverse source-frame pose before correcting Kalman at the capture timestamp. The filter stores stabilized center and velocity. Project center, velocity and covariance back to image coordinates for search and publication. The rigid transform leaves area and aspect ratio as measured.
 - **Predict search box for the next inference frame.** Projects the corrected state to the next selected frame’s capture time. NanoTracker uses this prediction to position its search.
 
@@ -173,7 +177,7 @@ flowchart TD
 
 Acquisition starts when the caller submits a user-selected box or an explicit annotation seed with its matching frame and class. Until then the pipeline publishes `acquiring` results with empty boxes. VisDrone YOLO runs only after the selected target is marked lost. NanoTracker owns the selected appearance template. Reject unrelated or ambiguous YOLO recovery candidates using class, appearance and Kalman motion uncertainty.
 
-Coast following one rejection. After two consecutive rejected inference jobs or excessive measurement age, alternate YOLO and NanoTracker recovery. Use a configured freshness threshold based on the healthy measurement interval. Continue returning estimates during loss. Tag work with the selection generation, and bound pending frames and history. Correct delayed results at capture time. Already returned outputs remain immutable.
+Coast following one ordinary rejection. A fresh low-IoU disagreement enters recovery immediately. After two consecutive rejected inference jobs or excessive measurement age, alternate YOLO and NanoTracker recovery. Use a configured freshness threshold based on the healthy measurement interval. Continue returning estimates during loss. Tag work with the selection generation, and bound pending frames and history. Correct delayed results at capture time. Already returned outputs remain immutable.
 
 On each YOLO turn, start with the predicted box at the capture time of frame K. Along each moving axis, split the extra margin 70% in the direction of Kalman velocity and 30% behind the predicted box. The margin budget is the largest of one target dimension, three position standard deviations, or the estimated travel over 0.25 seconds. Along a stationary axis, split the extra room evenly. Limit the extra room to twice the target dimension and the entire crop to 35% of the frame dimension on each axis. If the predicted box itself exceeds that limit, narrow it around its center before adding context. Clip the crop to frame K without redistributing clipped margins, then add its origin to returned boxes. The log records the margins before clipping as `search_lead` and `search_trail`. Both are zero on stationary axes because those margins have no direction. If that crop is empty or yields no eligible match, retry once around a fresh high score NanoTracker box rejected by the motion gate before loss. The fallback is 1.5 times the hint dimensions, subject to the same frame cap. An appearance match on this retry restarts Kalman from the detector box with zero velocity. The usual two fresh NanoTracker confirmations still apply. See the [Car1 frame 344 recovery report](car1-frame-344-recovery-report.md).
 
@@ -210,6 +214,7 @@ Define the pipeline’s tunable values as named, read-only constants in `nanotra
 | `TARGET_CAPTURE_FPS` | 30 | Expected input rate for 30 results per second. |
 | `PENDING_FRAME_CAPACITY` | 1 | Keep the latest frame waiting for inference. |
 | `TRACKER_MIN_SCORE` | 0.90 | Minimum NanoTracker score for a measurement. |
+| `TRACKER_MIN_PREDICTION_IOU` | 0.50 | Minimum tracker–Kalman IoU while tracking or coasting. |
 | `MAX_CONSECUTIVE_REJECTIONS` | 2 | Inference rejections that trigger loss. |
 | `MEASUREMENT_FRESHNESS_SECONDS` | 0.40 | Maximum measurement age for `tracking`. Calibrate against healthy visual update intervals on the target device. |
 | `MEASUREMENT_HISTORY_SECONDS` | 1.0 | Maximum age at which a delayed measurement can be applied. Keep it at least as large as the freshness limit. |

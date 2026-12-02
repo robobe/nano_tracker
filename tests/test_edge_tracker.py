@@ -175,6 +175,54 @@ class EdgeTests(unittest.TestCase):
             self.assertEqual(edge.submit(9, .27, IMAGE).status, "tracking")
             self.assertEqual(detector_calls, [True, True])
 
+    def test_low_prediction_iou_sends_next_frame_to_yolo(self):
+        box = BoundingBox(20, 20, 12, 12)
+        seed = Detection(box, 3, 1.)
+        for dx, expected in ((4, "accepted"), (5, "tracker_prediction_iou_low")):
+            with self.subTest(dx=dx):
+                tracker = FakeTracker()
+                tracker.update = Mock(return_value=(box._replace(x=box.x + dx), .99))
+                detector = Mock(return_value=[])
+                with EdgeTracker(tracker, detector) as edge:
+                    edge.submit(0, 0., IMAGE, seed=seed)
+                    self.wait_for(lambda: edge.idle)
+                    edge.submit(1, .03, IMAGE)
+                    self.wait_for(lambda: edge.idle)
+                    self.assertEqual(edge.last_outcome.reason, expected)
+                    result = edge.submit(2, .06, IMAGE)
+                    self.wait_for(lambda: edge.idle)
+                    if dx == 5:
+                        self.assertEqual((result.status, result.measurement_frame), ("lost", 0))
+                        self.assertEqual(edge.last_outcome.engine, "yolo")
+                        detector.assert_called_once()
+                    else:
+                        self.assertEqual((result.status, result.measurement_frame), ("tracking", 1))
+                        detector.assert_not_called()
+
+    def test_stale_low_iou_cannot_mark_snapshot_recovering(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class DelayedTracker(FakeTracker):
+            def update(self, image, *, search_box):
+                entered.set()
+                release.wait(2)
+                return BOX._replace(x=40), .99
+
+        with EdgeTracker(DelayedTracker(), empty_detector) as edge:
+            edge.submit(0, 0., IMAGE, seed=SEED)
+            self.wait_for(lambda: edge.idle)
+            try:
+                edge.submit(1, .03, IMAGE)
+                self.assertTrue(entered.wait(1))
+                edge.submit(2, 1.1, IMAGE)
+                edge.discard_pending()
+            finally:
+                release.set()
+            self.wait_for(lambda: edge.idle)
+            self.assertEqual(edge.last_outcome.reason, "measurement_too_old")
+            self.assertFalse(edge._snapshot.recovering)
+            self.assertEqual(edge._snapshot.rejections, 0)
+
     def test_appearance_verified_yolo_match_reseeds_nanotracker(self):
         class RecordingTracker(FakeTracker):
             def __init__(self):
@@ -419,7 +467,9 @@ class EdgeTests(unittest.TestCase):
             local = hint._replace(x=hint.x - left, y=hint.y - top)
             return [Detection(local, seed.class_id, .85)]
 
-        with EdgeTracker(TurningTracker(), detect) as edge:
+        with patch("nanotracker.edge_config.TRACKER_MIN_PREDICTION_IOU", 0.), EdgeTracker(
+            TurningTracker(), detect,
+        ) as edge:
             for frame_id in range(4):
                 edge.submit(frame_id, frame_id * .03, pixels, seed=seed if frame_id == 0 else None)
                 self.wait_for(lambda f=frame_id: edge.last_outcome is not None

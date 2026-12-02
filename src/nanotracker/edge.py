@@ -386,7 +386,8 @@ class EdgeTracker:
                     snapshot = _Snapshot(history.latest, frame.id)
                 else:
                     predicted = history.latest.predict(frame.time).in_frame(frame.pose)
-                    details.update(predicted_box=predicted.box, position_std=predicted.position_std,
+                    predicted_box = predicted.box
+                    details.update(predicted_box=predicted_box, position_std=predicted.position_std,
                                    motion_threshold=cfg.MOTION_GATE_MAX_SQUARED_DISTANCE)
                     if engine == "yolo":
                         use_detector = False
@@ -398,7 +399,7 @@ class EdgeTracker:
                         score = details.pop("score", None)
                     else:
                         use_detector = True
-                        box, raw_score = self._tracker.update(frame.pixels, search_box=predicted.box)
+                        box, raw_score = self._tracker.update(frame.pixels, search_box=predicted_box)
                         tracker_box = (tuple(float(value) if np.isfinite(value) else None for value in box)
                                        if box is not None else None)
                         score = float(raw_score) if np.isfinite(raw_score) else None
@@ -407,22 +408,35 @@ class EdgeTracker:
                             reason = "low_tracker_score"
                         elif not _valid_box(box):
                             reason = "invalid_box"
-                        elif not _motion_gate(predicted, box):
-                            reason = "motion_gate_failed"
+                        else:
                             if not lost:
-                                recovery_hint = (frame.time, map_box(box, frame.pose, inverse=True))
-                        elif lost:
-                            appearance = float(self._tracker.appearance_similarity(frame.pixels, box))
-                            details.update(appearance_score=appearance if np.isfinite(appearance) else None,
-                                           appearance_threshold=cfg.RECOVERY_MIN_APPEARANCE)
-                            if not np.isfinite(appearance) or appearance < cfg.RECOVERY_MIN_APPEARANCE:
-                                reason = "appearance_gate_failed"
+                                overlap = _box_iou(predicted_box, box)
+                                details.update(tracker_prediction_iou=overlap,
+                                               tracker_prediction_iou_threshold=cfg.TRACKER_MIN_PREDICTION_IOU)
+                                if overlap < cfg.TRACKER_MIN_PREDICTION_IOU:
+                                    reason = "tracker_prediction_iou_low"
+                            if reason == "accepted" and not _motion_gate(predicted, box):
+                                reason = "motion_gate_failed"
+                                if not lost:
+                                    recovery_hint = (frame.time, map_box(box, frame.pose, inverse=True))
+                            elif reason == "accepted" and lost:
+                                appearance = float(self._tracker.appearance_similarity(frame.pixels, box))
+                                details.update(appearance_score=appearance if np.isfinite(appearance) else None,
+                                               appearance_threshold=cfg.RECOVERY_MIN_APPEARANCE)
+                                if not np.isfinite(appearance) or appearance < cfg.RECOVERY_MIN_APPEARANCE:
+                                    reason = "appearance_gate_failed"
                         if reason == "accepted":
                             measurement = box
 
                     with self._condition:
                         age = self._last_time - frame.time
                     details.update(measurement_age=age)
+                    iou_loss = reason == "tracker_prediction_iou_low"
+                    stale_disagreement = iou_loss and age > self._history_seconds
+                    if stale_disagreement:
+                        reason = "measurement_too_old"
+                    elif iou_loss:
+                        recovery_hint = None
                     if measurement is not None and age > self._history_seconds:
                         measurement = None
                         reason = "measurement_too_old"
@@ -454,9 +468,9 @@ class EdgeTracker:
                             reason = ("awaiting_nanotracker_confirmation" if engine == "yolo"
                                       else "confirmation_too_old" if age > self._freshness
                                       else "awaiting_more_confirmations")
-                    else:
+                    elif not stale_disagreement:
                         snapshot = replace(snapshot, rejections=snapshot.rejections + 1,
-                                           recovering=bool(lost), confirmations=0)
+                                           recovering=bool(lost or iou_loss), confirmations=0)
             except Exception as exc:
                 error = exc
                 reason = "inference_error"
@@ -641,6 +655,15 @@ class EdgeTracker:
 
 def _valid_box(box):
     return np.isfinite(box).all() and min(box[2:]) > 0
+
+
+def _box_iou(a, b):
+    x, y, w, h = a
+    bx, by, bw, bh = b
+    overlap_w = max(0., min(x + w, bx + bw) - max(x, bx))
+    overlap_h = max(0., min(y + h, by + bh) - max(y, by))
+    intersection = overlap_w * overlap_h
+    return intersection / (w * h + bw * bh - intersection)
 
 
 def _motion_gate(predicted, box):
