@@ -108,7 +108,7 @@ uv run --no-sync python examples/feartracker_video.py --fear-root third_party/FE
   --onnx-model models/feartracker/FEAR-XS-NoEmbs.onnx --video data/car1.mp4 --device cpu
 ```
 
-This uses the exported ONNX model. In VS Code, use **Tasks: Run Task → Run FEARTracker ONNX Car1 (CPU)** with the current project environment. For pause, step, reseed, and ground-truth overlay, run **Debug FEARTracker Car1 (CPU)**. To run FEAR with the Kalman estimator and YOLO recovery handoff, use **Debug FEAR + Kalman + YOLO Car1 (CPU)**. See [FEARTracker example setup](docs/feartracker-example.md) for source checkout, checkpoint, `.venv` package setup, and export instructions.
+This uses the exported ONNX model. In VS Code, use **Tasks: Run Task → Run FEARTracker ONNX Car1 (CPU)** with the current project environment. For pause, step, reseed, and ground-truth overlay, run **Debug FEARTracker Car1 (CPU)**. To run FEAR with the Kalman estimator and YOLO recovery handoff, choose **Debug FEAR + Kalman + YOLO Car1 (CPU)** or **Debug FEAR + Kalman + YOLO Car4 (CPU)**. See [FEARTracker example setup](docs/feartracker-example.md) for source checkout, checkpoint, `.venv` package setup, and export instructions.
 
 To export the FEAR-XS neural network to a fixed-shape ONNX graph after installing ONNX Runtime, run:
 
