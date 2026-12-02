@@ -348,6 +348,7 @@ class EdgeTracker:
         use_detector = True
         recovery_hint = None
         reference_size = None
+        frozen_crop_size = None
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._closed or self._selection is not None
@@ -360,6 +361,7 @@ class EdgeTracker:
                     use_detector = True
                     recovery_hint = None
                     reference_size = None
+                    frozen_crop_size = None
                 selection, self._selection = self._selection, None
                 frame = selection[0] if selection else self._pending
                 if self._pending is not None and self._pending.id <= frame.id:
@@ -398,7 +400,15 @@ class EdgeTracker:
                         if recovery_hint is not None and frame.time - recovery_hint[0] <= self._freshness:
                             hint_box = map_box(recovery_hint[1], frame.pose)
                         measurement = self._recover(frame.pixels, selected.class_id, predicted, details, hint_box,
-                                                    reference_size=reference_size)
+                                                    reference_size=reference_size,
+                                                    frozen_crop_size=frozen_crop_size)
+                        primary_details = details.get("primary_search", details)
+                        multiple_detections = primary_details.get("valid_detection_count", 0) > 1
+                        freeze_activated = frozen_crop_size is None and multiple_detections
+                        if freeze_activated:
+                            crop = primary_details["search_crop"]
+                            frozen_crop_size = (crop[2], crop[3])
+                        details["search_crop_freeze_activated"] = freeze_activated
                         reason = details.pop("reason")
                         score = details.pop("score", None)
                     else:
@@ -466,6 +476,8 @@ class EdgeTracker:
                         confirmed = confirmations >= cfg.RECOVERY_NANO_CONFIRMATIONS
                         handoff_count = confirmations if lost else 0
                         handoff_complete = bool(lost and confirmed)
+                        if handoff_complete:
+                            frozen_crop_size = None
                         # YOLO relocates the search. NanoTracker must confirm before tracking resumes.
                         snapshot = _Snapshot(history.latest, frame.id,
                                              recovering=bool(lost and not confirmed),
@@ -537,12 +549,14 @@ class EdgeTracker:
                     self.log_event("worker_restarted", previous_target_id=generation,
                                    target_id=self._generation, requires_seed=self._selection is None)
 
-    def _recover(self, pixels, class_id, predicted, details=None, hint_box=None, *, reference_size=None):
+    def _recover(self, pixels, class_id, predicted, details=None, hint_box=None, *, reference_size=None,
+                 frozen_crop_size=None):
         if details is None:
             details = {}
         if reference_size is None:
             reference_size = predicted.box[2:]
-        match = self._recover_crop(pixels, class_id, predicted, details, reference_size)
+        match = self._recover_crop(pixels, class_id, predicted, details, reference_size,
+                                   frozen_crop_size=frozen_crop_size)
         if hint_box is not None and details["reason"] in ("no_eligible_yolo_match", "empty_yolo_crop"):
             primary = details.copy()
             details.clear()
@@ -550,7 +564,8 @@ class EdgeTracker:
             details["primary_search"] = primary
         return match
 
-    def _recover_crop(self, pixels, class_id, predicted, details, reference_size, hint_box=None):
+    def _recover_crop(self, pixels, class_id, predicted, details, reference_size, hint_box=None,
+                      frozen_crop_size=None):
         height, width = pixels.shape[:2]
         target = predicted.box if hint_box is None else hint_box
         velocity = predicted.mean[4:6] if hint_box is None else np.zeros(2)
@@ -574,10 +589,17 @@ class EdgeTracker:
         before = uncertainty + padding + np.where(velocity < 0, forward, np.where(velocity > 0, trail, motion / 2))
         crop_size = base_size + 2 * (uncertainty + padding) + motion
         center = np.array([target.x, target.y]) + target_size / 2
-        start = center - base_size / 2 - before
-        left, top = (max(0, floor(value)) for value in start)
-        right = min(width, ceil(start[0] + crop_size[0]), left + int(crop_limit[0]))
-        bottom = min(height, ceil(start[1] + crop_size[1]), top + int(crop_limit[1]))
+        if hint_box is None and frozen_crop_size is not None:
+            crop_size = np.minimum(np.asarray(frozen_crop_size), crop_limit)
+            start = center - crop_size / 2
+            left, top = (max(0, floor(value)) for value in start)
+            right = min(width, left + int(crop_size[0]), left + int(crop_limit[0]))
+            bottom = min(height, top + int(crop_size[1]), top + int(crop_limit[1]))
+        else:
+            start = center - base_size / 2 - before
+            left, top = (max(0, floor(value)) for value in start)
+            right = min(width, ceil(start[0] + crop_size[0]), left + int(crop_limit[0]))
+            bottom = min(height, ceil(start[1] + crop_size[1]), top + int(crop_limit[1]))
         details.update(search_crop=(left, top, max(0, right - left), max(0, bottom - top)),
                        search_minimum_size=minimum.tolist() if hint_box is None else None,
                        search_uncertainty_margin=uncertainty.tolist(),
@@ -586,6 +608,8 @@ class EdgeTracker:
                        search_lead=tuple(map(float, np.where(velocity != 0, forward, 0))),
                        search_trail=tuple(map(float, np.where(velocity != 0, trail, 0))),
                        search_velocity_source="kalman" if hint_box is None else "tracker_hint",
+                       search_crop_frozen=hint_box is None and frozen_crop_size is not None,
+                       search_crop_frozen_size=frozen_crop_size if hint_box is None else None,
                        appearance_threshold=cfg.RECOVERY_MIN_APPEARANCE,
                        appearance_gap_threshold=cfg.RECOVERY_MIN_APPEARANCE_GAP)
         if left >= right or top >= bottom:
@@ -596,6 +620,7 @@ class EdgeTracker:
         detector_candidates = []
         logged_candidates = []
         rejected = {}
+        valid_detection_count = 0
         max_ratio = cfg.RECOVERY_MAX_DIMENSION_RATIO
         reference_width, reference_height = reference_size
         for detection in self._detector(pixels[top:bottom, left:right]):
@@ -622,6 +647,7 @@ class EdgeTracker:
                                                   detector_score=float(detection.score), accepted=False,
                                                   reason=reason, size_ratio=size_ratio, area_ratio=area_ratio))
                     continue
+                valid_detection_count += 1
                 motion_passed = _motion_gate(predicted, box)
                 appearance = float(self._tracker.appearance_similarity(pixels, box))
                 detector_score = float(detection.score)
@@ -646,6 +672,7 @@ class EdgeTracker:
             rejected[reason] = rejected.get(reason, 0) + 1
         candidates.sort(key=lambda candidate: candidate[0], reverse=True)
         details.update(rejected_candidates=rejected, candidate_count=len(candidates),
+                       valid_detection_count=valid_detection_count,
                        detections=logged_candidates)
         if not candidates:
             high_confidence = [item for item in detector_candidates

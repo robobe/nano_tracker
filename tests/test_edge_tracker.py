@@ -504,6 +504,85 @@ class EdgeTests(unittest.TestCase):
             self.assertEqual(details["search_crop"], (130, 130, 140, 140))
             self.assertEqual(details["search_uncertainty_margin"], [69., 69.])
 
+    def test_multiple_yolo_detections_freeze_crop_size_and_follow_prediction(self):
+        pixels = np.zeros((400, 400, 3), dtype=np.uint8)
+        detections = [
+            Detection(BoundingBox(5, 5, 12, 16), 3, .9),
+            Detection(BoundingBox(40, 5, 12, 16), 3, .9),
+        ]
+        with EdgeTracker(FakeTracker(), lambda _: detections) as edge:
+            predicted = _History(_Frame(0, 0., pixels), BoundingBox(190, 190, 20, 20), 1).latest
+            details = {}
+            edge._recover(pixels, 3, predicted, details, reference_size=(12, 16))
+            self.assertEqual(details["valid_detection_count"], 2)
+            frozen_size = (details["search_crop"][2], details["search_crop"][3])
+
+            predicted.mean[0] += 30
+            details = {}
+            edge._recover(pixels, 3, predicted, details, reference_size=(12, 16),
+                          frozen_crop_size=frozen_size)
+            left, top, width, height = details["search_crop"]
+            self.assertTrue(details["search_crop_frozen"])
+            self.assertEqual((width, height), frozen_size)
+            self.assertAlmostEqual(left + width / 2, predicted.box.x + predicted.box.width / 2, delta=.5)
+            self.assertAlmostEqual(top + height / 2, predicted.box.y + predicted.box.height / 2, delta=.5)
+
+            detections.pop()
+            details = {}
+            edge._recover(pixels, 3, predicted, details, reference_size=(12, 16))
+            self.assertEqual(details["valid_detection_count"], 1)
+            self.assertFalse(details["search_crop_frozen"])
+
+    def test_yolo_crop_freeze_persists_until_recovery_then_clears(self):
+        class AdjustableTracker(FakeTracker):
+            score = .1
+
+            def update(self, image, *, search_box):
+                return self.box, self.score
+
+        tracker = AdjustableTracker()
+        crop_sizes = []
+        detector_calls = 0
+
+        def detect(crop):
+            nonlocal detector_calls
+            detector_calls += 1
+            crop_sizes.append(crop.shape[1::-1])
+            height, width = crop.shape[:2]
+            box = BoundingBox((width - BOX.width) / 2, (height - BOX.height) / 2,
+                              BOX.width, BOX.height)
+            if detector_calls == 1:
+                return [Detection(box, 3, .9), Detection(box._replace(x=box.x + 1), 3, .9)]
+            if detector_calls == 2:
+                tracker.score = .99
+                return [Detection(box, 3, .9)]
+            return []
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "edge.jsonl"
+            with EdgeLog(path, backend="test", models={}) as log:
+                with EdgeTracker(tracker, detect, freshness_seconds=.4, log=log) as edge:
+                    edge.submit(0, 0., IMAGE, seed=SEED)
+                    self.wait_for(lambda: edge.idle)
+                    for frame_id in (1, 2, 3, 4, 5, 6, 7):
+                        edge.submit(frame_id, frame_id / 30, IMAGE)
+                        self.wait_for(lambda frame_id=frame_id: edge.last_outcome.frame_id == frame_id)
+                    self.assertEqual(edge._status(edge._snapshot, 7 / 30), "tracking")
+                    tracker.score = .1
+                    for frame_id in (8, 9, 10):
+                        edge.submit(frame_id, frame_id / 30, IMAGE)
+                        self.wait_for(lambda frame_id=frame_id: edge.last_outcome.frame_id == frame_id)
+            decisions = [json.loads(line) for line in path.read_text().splitlines()
+                         if '"event": "measurement_decision"' in line]
+
+        yolo_decisions = [item for item in decisions if item["engine"] == "yolo"]
+        self.assertEqual(len(yolo_decisions), 3)
+        self.assertEqual(yolo_decisions[0]["valid_detection_count"], 2)
+        self.assertTrue(yolo_decisions[0]["search_crop_freeze_activated"])
+        self.assertEqual(crop_sizes[0], crop_sizes[1])
+        self.assertTrue(yolo_decisions[1]["search_crop_frozen"])
+        self.assertFalse(yolo_decisions[2]["search_crop_frozen"])
+
     def test_yolo_retries_around_recent_motion_gate_rejection(self):
         seed = Detection(BoundingBox(100, 100, 12, 16), 3, 1.)
         hint = BoundingBox(60, 100, 12, 16)
